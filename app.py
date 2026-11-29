@@ -58,6 +58,19 @@ st.markdown(
 )
 
 
+def strip_timezones(df: pd.DataFrame) -> pd.DataFrame:
+    """Removes timezone info from datetime columns so Excel/xlsxwriter export never fails."""
+    clean_df = df.copy()
+    for col in clean_df.columns:
+        if isinstance(clean_df[col].dtype, pd.DatetimeTZDtype):
+            clean_df[col] = clean_df[col].dt.tz_localize(None)
+        elif clean_df[col].dtype == "object":
+            sample = clean_df[col].dropna().head(5)
+            if not sample.empty and any(getattr(val, "tzinfo", None) is not None for val in sample):
+                clean_df[col] = pd.to_datetime(clean_df[col], errors="coerce").dt.tz_localize(None)
+    return clean_df
+
+
 def extract_text_bytes(file_bytes: bytes) -> bytes:
     """Unwraps ZIP archives even when saved with a .txt extension."""
     if file_bytes.startswith(b"PK\x03\x04"):
@@ -140,7 +153,7 @@ def parse_biologic_txt(file_bytes: bytes) -> pd.DataFrame:
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
 
-    return df
+    return strip_timezones(df)
 
 
 @st.cache_data(show_spinner=False)
@@ -192,7 +205,7 @@ def parse_neware_nda(file_bytes: bytes, suffix: str = ".nda") -> pd.DataFrame:
         if "Discharge_Capacity (mAh)" in df.columns or "Charge_Capacity (mAh)" in df.columns:
             df["Capacity (mAh)"] = d_cap + c_cap
 
-    return df
+    return strip_timezones(df)
 
 
 @st.cache_data(show_spinner=False)
@@ -246,7 +259,7 @@ def parse_biologic_mpr(file_bytes: bytes) -> pd.DataFrame:
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
 
-    return df
+    return strip_timezones(df)
 
 
 def prepare_plot_df(df: pd.DataFrame, max_points: int = 5000) -> pd.DataFrame:
@@ -308,7 +321,7 @@ def detect_hardware_schema(file_name: str, df: pd.DataFrame, selected_schema: st
     cols_lower = " ".join(str(c).lower() for c in df.columns)
     if ext == ".mpr" or "ewe" in cols_lower or "ecell" in cols_lower or "ox_red" in cols_lower:
         return "BioLogic (EC-Lab)"
-    if ext in (".nda", ".ndax") or "discharge_capacity(mah)" in cols_lower:
+    if ext in (".nda", ".ndax") or "discharge_capacity (mah)" in cols_lower or "discharge_capacity(mah)" in cols_lower:
         return "Neware (BTS)"
     if ext == ".res" or "step_index" in cols_lower:
         return "Arbin Instruments"
@@ -489,7 +502,7 @@ def compute_qa_analytics(df: pd.DataFrame, file_name: str, selected_schema: str)
 def generate_qa_excel(df: pd.DataFrame, file_name: str, selected_schema: str) -> bytes:
     """Generates a formatted multi-sheet Excel QA Report (.xlsx)."""
     exec_summary_df, cycle_summary_df, voltage_status, _ = compute_qa_analytics(df, file_name, selected_schema)
-    normalized_capped_df = df.head(100_000).copy()
+    normalized_capped_df = strip_timezones(df.head(100_000))
 
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="xlsxwriter") as writer:
@@ -772,7 +785,7 @@ if input_mode == "⚡ Instant Demo (Pre-loaded CALCE Run)":
     m1.metric("Max Voltage (V)", "4.200 V")
     m2.metric("Discharge Capacity", "1,200.00 mAh")
     m3.metric("Data Points Ingested", f"{len(df):,}")
-    m4.metric("Physics Guardrail Status", "Verified (Butler-Volmer)")
+    m4.metric("Physics Guardrail", "Butler-Volmer OK")
 
     # 1-Click QA Report Export Bar (Excel + PDF)
     st.markdown("### 📋 1-Click QA Report & Batch Certificate")
@@ -861,9 +874,9 @@ else:
             elif ext == ".mpr":
                 df = parse_biologic_mpr(raw_bytes)
             elif ext in (".xlsx", ".xls"):
-                df = pd.read_excel(io.BytesIO(raw_bytes))
+                df = strip_timezones(pd.read_excel(io.BytesIO(raw_bytes)))
             elif ext == ".csv" and not raw_bytes.startswith(b"PK\x03\x04"):
-                df = pd.read_csv(io.BytesIO(raw_bytes))
+                df = strip_timezones(pd.read_csv(io.BytesIO(raw_bytes)))
             elif ext == ".txt" or raw_bytes.startswith(b"PK\x03\x04"):
                 df = parse_biologic_txt(raw_bytes)
             else:
@@ -885,7 +898,7 @@ else:
             m1.metric("Max Voltage (V)", f"{max_v:.3f} V")
             m2.metric("Discharge Capacity", f"{max_cap:.2f} mAh")
             m3.metric("Data Points Ingested", f"{total_rows:,}")
-            m4.metric("Data Schema Status", "Standardized (.lattice)")
+            m4.metric("Data Schema Status", ".lattice Ready")
 
             # 1-Click QA Report Generator (Multi-Tab Excel + Tamper-Proof PDF Certificate)
             st.markdown("### 📋 1-Click QA Report & Batch Certificate")
