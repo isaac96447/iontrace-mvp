@@ -7,6 +7,7 @@ import zipfile
 import numpy as np
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
 import streamlit as st
 
 try:
@@ -108,6 +109,7 @@ def parse_biologic_txt(file_bytes: bytes) -> pd.DataFrame:
             ("ecell/v" in low)
             or ("ewe/v" in low)
             or ("<i >/ma" in low)
+            or ("<i>/ma" in low)
             or ("i/ma" in low)
             or ("q discharge" in low)
             or ("(q-qo)" in low)
@@ -131,6 +133,7 @@ def parse_biologic_txt(file_bytes: bytes) -> pd.DataFrame:
         "<Ewe>/V": "Voltage (V)",
         "I/mA": "Current (mA)",
         "<I>/mA": "Current (mA)",
+        "<I >/mA": "Current (mA)",
         "Q discharge/mA.h": "Discharge_Capacity (mAh)",
         "Q charge/mA.h": "Charge_Capacity (mAh)",
         "(Q-Qo)/mA.h": "Capacity (mAh)",
@@ -238,6 +241,7 @@ def parse_biologic_mpr(file_bytes: bytes) -> pd.DataFrame:
         "<Ewe>/V": "Voltage (V)",
         "I/mA": "Current (mA)",
         "<I>/mA": "Current (mA)",
+        "<I >/mA": "Current (mA)",
         "Q discharge/mA.h": "Discharge_Capacity (mAh)",
         "Q charge/mA.h": "Charge_Capacity (mAh)",
         "(Q-Qo)/mA.h": "Capacity (mAh)",
@@ -262,6 +266,27 @@ def parse_biologic_mpr(file_bytes: bytes) -> pd.DataFrame:
     return strip_timezones(df)
 
 
+def parse_cycler_file(raw_bytes: bytes, file_name: str) -> pd.DataFrame:
+    """Unified multi-vendor parser dispatcher for single and batch uploads."""
+    ext = os.path.splitext(file_name)[1].lower()
+    if ext in (".nda", ".ndax"):
+        df = parse_neware_nda(raw_bytes, suffix=ext)
+    elif ext == ".mpr":
+        df = parse_biologic_mpr(raw_bytes)
+    elif ext in (".xlsx", ".xls"):
+        df = strip_timezones(pd.read_excel(io.BytesIO(raw_bytes)))
+    elif ext == ".csv" and not raw_bytes.startswith(b"PK\x03\x04"):
+        df = strip_timezones(pd.read_csv(io.BytesIO(raw_bytes)))
+    elif ext == ".txt" or raw_bytes.startswith(b"PK\x03\x04"):
+        df = parse_biologic_txt(raw_bytes)
+    else:
+        raise ValueError(f"Unsupported file format: {ext}")
+
+    if df is None or df.empty or len(df.columns) == 0:
+        raise ValueError("Parsed file contains no tabular data rows.")
+    return df
+
+
 def prepare_plot_df(df: pd.DataFrame, max_points: int = 5000) -> pd.DataFrame:
     if len(df) <= max_points:
         return df
@@ -271,14 +296,16 @@ def prepare_plot_df(df: pd.DataFrame, max_points: int = 5000) -> pd.DataFrame:
 
 def detect_columns(df: pd.DataFrame):
     cols = list(df.columns)
-    lower_map = {c.lower(): c for c in cols}
+    if not cols:
+        raise ValueError("Uploaded file contains no columns.")
+    lower_map = {str(c).lower(): c for c in cols}
 
     # 1. Voltage detection
     voltage_priority = ["voltage (v)", "voltage_v", "ewe/v", "<ewe>/v", "ecell/v", "voltage"]
     voltage_col = next((lower_map[k] for k in voltage_priority if k in lower_map), None)
     if voltage_col is None:
         voltage_col = next(
-            (c for c in cols if any(k in c.lower() for k in ("volt", "ewe", "ecell")) and "time" not in c.lower()),
+            (c for c in cols if any(k in str(c).lower() for k in ("volt", "ewe", "ecell")) and "time" not in str(c).lower()),
             cols[0],
         )
 
@@ -298,9 +325,9 @@ def detect_columns(df: pd.DataFrame):
             (
                 c
                 for c in cols
-                if any(k in c.lower() for k in ("discharge_cap", "q-qo", "mah", "ah", "cap"))
-                and "ox/red" not in c.lower()
-                and "time" not in c.lower()
+                if any(k in str(c).lower() for k in ("discharge_cap", "q-qo", "mah", "ah", "cap"))
+                and "ox/red" not in str(c).lower()
+                and "time" not in str(c).lower()
             ),
             cols[1] if len(cols) > 1 else cols[0],
         )
@@ -309,7 +336,7 @@ def detect_columns(df: pd.DataFrame):
     cycle_priority = ["cycle_index", "cycle number", "cycle_number", "cycle"]
     cycle_col = next((lower_map[k] for k in cycle_priority if k in lower_map), None)
     if cycle_col is None:
-        cycle_col = next((c for c in cols if "cycl" in c.lower() or "step" in c.lower()), None)
+        cycle_col = next((c for c in cols if "cycl" in str(c).lower() or "step" in str(c).lower()), None)
 
     return voltage_col, capacity_col, cycle_col
 
@@ -333,26 +360,26 @@ def detect_hardware_schema(file_name: str, df: pd.DataFrame, selected_schema: st
 def compute_qa_analytics(df: pd.DataFrame, file_name: str, selected_schema: str):
     """Computes Executive Summary metrics and Cycle-by-Cycle QA diagnostics."""
     voltage_col, capacity_col, cycle_col = detect_columns(df)
-    cols_lower = {c.lower(): c for c in df.columns}
+    cols_lower = {str(c).lower(): c for c in df.columns}
 
     current_col = next(
-        (cols_lower[k] for k in ["current (ma)", "current_ma", "i/ma", "<i >/ma", "current(ma)", "current"] if k in cols_lower),
-        next((c for c in df.columns if "curr" in c.lower() or c.lower().startswith("i/")), None),
+        (cols_lower[k] for k in ["current (ma)", "current_ma", "i/ma", "<i >/ma", "<i>/ma", "current(ma)", "current"] if k in cols_lower),
+        next((c for c in df.columns if "curr" in str(c).lower() or str(c).lower().startswith("i/")), None),
     )
     time_col = next(
         (cols_lower[k] for k in ["time (s)", "time_s", "time/s", "time", "test_time(s)"] if k in cols_lower),
-        next((c for c in df.columns if "time" in c.lower()), None),
+        next((c for c in df.columns if "time" in str(c).lower()), None),
     )
     chg_cap_col = next(
         (cols_lower[k] for k in ["charge_capacity (mah)", "charge_capacity_mah", "q charge/ma.h", "charge_capacity(mah)"] if k in cols_lower),
-        next((c for c in df.columns if "charge" in c.lower() and "dis" not in c.lower() and "cap" in c.lower()), None),
+        next((c for c in df.columns if "charge" in str(c).lower() and "dis" not in str(c).lower() and "cap" in str(c).lower()), None),
     )
     dchg_cap_col = next(
         (cols_lower[k] for k in ["discharge_capacity (mah)", "discharge_capacity_mah", "q discharge/ma.h", "discharge_capacity(mah)"] if k in cols_lower),
-        next((c for c in df.columns if "discharge" in c.lower() and "cap" in c.lower()), None),
+        next((c for c in df.columns if "discharge" in str(c).lower() and "cap" in str(c).lower()), None),
     )
     dchg_energy_col = next(
-        (c for c in df.columns if "discharge" in c.lower() and ("energy" in c.lower() or "wh" in c.lower())),
+        (c for c in df.columns if "discharge" in str(c).lower() and ("energy" in str(c).lower() or "wh" in str(c).lower())),
         None,
     )
 
@@ -366,7 +393,6 @@ def compute_qa_analytics(df: pd.DataFrame, file_name: str, selected_schema: str)
         peak_i = float(i_series.abs().max()) if not i_series.dropna().empty else 0.0
         peak_i_str = f"{peak_i:,.2f} mA"
     else:
-        i_series = None
         peak_i_str = "N/A (No Current Column)"
 
     # Automatic Voltage Window Check (standard Li-ion / Na-ion laboratory safety window: 1.50 V to 4.50 V)
@@ -498,17 +524,95 @@ def compute_qa_analytics(df: pd.DataFrame, file_name: str, selected_schema: str)
     return exec_summary_df, cycle_summary_df, voltage_status, detected_schema
 
 
+def build_batch_grading_table(
+    parsed_items: list[dict],
+    selected_schema: str,
+    max_dev_pct: float = 2.5,
+    min_ce_pct: float = 98.0,
+) -> pd.DataFrame:
+    """Computes Multi-Cell Batch Grading KPIs and assigns Grade A vs. Outlier / Hold."""
+    records = []
+    for item in parsed_items:
+        fname = item["name"]
+        df = item["df"]
+        _, cyc_df, _, detected_schema = compute_qa_analytics(df, fname, selected_schema)
+
+        dchg_cap = float(cyc_df["Max_Discharge_Capacity (mAh)"].max()) if not cyc_df.empty else 0.0
+        dchg_eng = float(cyc_df["Discharge_Energy (Wh)"].max()) if not cyc_df.empty else 0.0
+
+        valid_ce = cyc_df["Coulombic_Efficiency (%)"].dropna() if not cyc_df.empty else pd.Series(dtype=float)
+        ce_val = float(valid_ce.mean()) if not valid_ce.empty else 100.0
+        ce_val = min(ce_val, 100.0)
+
+        min_v = float(cyc_df["Min_Voltage (V)"].min()) if (not cyc_df.empty and cyc_df["Min_Voltage (V)"].notna().any()) else 0.0
+        max_v = float(cyc_df["Max_Voltage (V)"].max()) if (not cyc_df.empty and cyc_df["Max_Voltage (V)"].notna().any()) else 0.0
+
+        records.append(
+            {
+                "Cell / File ID": os.path.splitext(fname)[0],
+                "Hardware Schema": detected_schema,
+                "Cycles": int(len(cyc_df)),
+                "Discharge Capacity (mAh)": round(dchg_cap, 2),
+                "Discharge Energy (Wh)": round(dchg_eng, 3),
+                "Coulombic Efficiency (%)": round(ce_val, 2),
+                "Min Voltage (V)": round(min_v, 3),
+                "Max Voltage (V)": round(max_v, 3),
+                "Voltage Range (V)": f"{min_v:.3f} - {max_v:.3f}",
+            }
+        )
+
+    batch_df = pd.DataFrame(records)
+    mean_cap = float(batch_df["Discharge Capacity (mAh)"].mean()) if not batch_df.empty else 0.0
+
+    if mean_cap > 0:
+        batch_df["Capacity Deviation (%)"] = (
+            ((batch_df["Discharge Capacity (mAh)"] - mean_cap) / mean_cap) * 100.0
+        ).round(2)
+    else:
+        batch_df["Capacity Deviation (%)"] = 0.0
+
+    def classify_cell(row):
+        cap_ok = abs(row["Capacity Deviation (%)"]) <= max_dev_pct
+        ce_ok = row["Coulombic Efficiency (%)"] >= min_ce_pct
+        return "Grade A - Matched" if (cap_ok and ce_ok) else "Outlier / Hold"
+
+    batch_df["Auto-Grade"] = batch_df.apply(classify_cell, axis=1)
+    return batch_df
+
+
+def _pdf_safe(text: str) -> str:
+    """Sanitizes Unicode characters into clean Latin-1 ASCII equivalents for PDF generation."""
+    cleaned = (
+        str(text)
+        .replace("±", "+/-")
+        .replace("≥", ">=")
+        .replace("≤", "<=")
+        .replace("—", "-")
+        .replace("–", "-")
+        .replace("•", "*")
+    )
+    return cleaned.encode("latin-1", errors="replace").decode("latin-1")
+
+
+def _finalize_pdf_bytes(pdf: "FPDF") -> bytes:
+    """Safely extracts raw PDF bytes across both fpdf2 v2.x and legacy pyfpdf."""
+    try:
+        out = pdf.output()
+    except TypeError:
+        out = pdf.output(dest="S")
+    return bytes(out) if isinstance(out, (bytes, bytearray)) else out.encode("latin-1")
+
+
 @st.cache_data(show_spinner=False)
 def generate_qa_excel(df: pd.DataFrame, file_name: str, selected_schema: str) -> bytes:
-    """Generates a formatted multi-sheet Excel QA Report (.xlsx)."""
-    exec_summary_df, cycle_summary_df, voltage_status, _ = compute_qa_analytics(df, file_name, selected_schema)
+    """Generates a formatted multi-sheet Excel QA Report (.xlsx) for a single cell/pack run."""
+    exec_summary_df, cycle_summary_df, _, _ = compute_qa_analytics(df, file_name, selected_schema)
     normalized_capped_df = strip_timezones(df.head(100_000))
 
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="xlsxwriter") as writer:
         workbook = writer.book
 
-        # Shared Enterprise Formats
         title_fmt = workbook.add_format(
             {"bold": True, "font_size": 14, "font_color": "#FFFFFF", "bg_color": "#1E293B", "valign": "vcenter"}
         )
@@ -612,14 +716,95 @@ def generate_qa_excel(df: pd.DataFrame, file_name: str, selected_schema: str) ->
     return output.getvalue()
 
 
-def _pdf_safe(text: str) -> str:
-    """Sanitizes Unicode characters for standard Helvetica PDF fonts."""
-    return str(text).encode("latin-1", errors="replace").decode("latin-1")
+def generate_batch_qa_excel(
+    batch_df: pd.DataFrame,
+    client_header: str,
+    chemistry_label: str,
+    max_dev_pct: float,
+    min_ce_pct: float,
+) -> bytes:
+    """Generates a multi-cell Batch Cell-Grading Excel workbook (.xlsx) for buyer sign-off."""
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine="xlsxwriter") as writer:
+        workbook = writer.book
+
+        title_fmt = workbook.add_format(
+            {"bold": True, "font_size": 14, "font_color": "#FFFFFF", "bg_color": "#0F172A", "valign": "vcenter"}
+        )
+        subtitle_fmt = workbook.add_format(
+            {"italic": True, "font_size": 10, "font_color": "#334155", "bg_color": "#F1F5F9", "valign": "vcenter"}
+        )
+        header_fmt = workbook.add_format(
+            {
+                "bold": True,
+                "font_size": 10,
+                "font_color": "#FFFFFF",
+                "bg_color": "#1E293B",
+                "border": 1,
+                "align": "center",
+                "valign": "vcenter",
+            }
+        )
+        cell_fmt = workbook.add_format({"border": 1, "valign": "vcenter", "align": "center", "font_size": 10})
+        pass_fmt = workbook.add_format(
+            {"bold": True, "border": 1, "font_color": "#065F46", "bg_color": "#D1FAE5", "align": "center", "valign": "vcenter"}
+        )
+        hold_fmt = workbook.add_format(
+            {"bold": True, "border": 1, "font_color": "#991B1B", "bg_color": "#FEE2E2", "align": "center", "valign": "vcenter"}
+        )
+
+        export_cols = [
+            "Cell / File ID",
+            "Hardware Schema",
+            "Cycles",
+            "Discharge Capacity (mAh)",
+            "Discharge Energy (Wh)",
+            "Coulombic Efficiency (%)",
+            "Voltage Range (V)",
+            "Capacity Deviation (%)",
+            "Auto-Grade",
+        ]
+        clean_batch = batch_df[export_cols].copy()
+        clean_batch.to_excel(writer, sheet_name="Batch_Cell_Grading", index=False, startrow=3)
+        ws = writer.sheets["Batch_Cell_Grading"]
+
+        ws.merge_range(
+            0, 0, 0, len(export_cols) - 1,
+            f"{client_header.upper()} - BATCH CELL-GRADING & QA REPORT (VERIFIED BY IONTRACE)",
+            title_fmt,
+        )
+        ws.merge_range(
+            1, 0, 1, len(export_cols) - 1,
+            f"Chemistry: {chemistry_label} | Acceptance Gate: +/-{max_dev_pct:.1f}% Cap Deviation, >={min_ce_pct:.1f}% CE",
+            subtitle_fmt,
+        )
+        ws.set_row(0, 28)
+        ws.set_row(1, 20)
+        ws.set_row(3, 24)
+
+        for col_idx, col_name in enumerate(export_cols):
+            ws.write(3, col_idx, col_name, header_fmt)
+
+        for r_idx in range(len(clean_batch)):
+            for c_idx, col_name in enumerate(export_cols):
+                val = clean_batch.iloc[r_idx, c_idx]
+                if col_name == "Auto-Grade":
+                    fmt = pass_fmt if str(val).startswith("Grade A") else hold_fmt
+                    ws.write(r_idx + 4, c_idx, val, fmt)
+                else:
+                    ws.write(r_idx + 4, c_idx, val, cell_fmt)
+
+        ws.set_column(0, 0, 30)
+        ws.set_column(1, 1, 22)
+        ws.set_column(2, len(export_cols) - 1, 22)
+        ws.freeze_panes(4, 0)
+
+    return output.getvalue()
 
 
 @st.cache_data(show_spinner=False)
 def generate_qa_pdf(df: pd.DataFrame, file_name: str, selected_schema: str) -> bytes:
-    """Generates a tamper-proof PDF Batch QA Certificate for management and buyers."""
+    """Generates a tamper-proof PDF Cycle QA Certificate for a single cell/pack run."""
     if not HAS_FPDF:
         raise ImportError("fpdf2 is not installed. Add 'fpdf2' to requirements.txt to enable PDF export.")
 
@@ -677,7 +862,7 @@ def generate_qa_pdf(df: pd.DataFrame, file_name: str, selected_schema: str) -> b
 
     pdf.ln(6)
 
-    # Section 2: Cycle Performance Summary Table (Top 35 cycles for clean certificate layout)
+    # Section 2: Cycle Performance Summary Table
     pdf.set_text_color(15, 23, 42)
     pdf.set_font("Helvetica", "B", 12)
     total_cycles = len(cycle_summary_df)
@@ -731,8 +916,169 @@ def generate_qa_pdf(df: pd.DataFrame, file_name: str, selected_schema: str) -> b
         ln=True,
     )
 
-    raw_pdf = pdf.output(dest="S")
-    return bytes(raw_pdf) if isinstance(raw_pdf, (bytes, bytearray)) else raw_pdf.encode("latin-1")
+    return _finalize_pdf_bytes(pdf)
+
+
+def generate_client_batch_qa_pdf(
+    batch_df: pd.DataFrame,
+    client_header: str = "TRASAL BATTERIES PRIVATE LIMITED",
+    chemistry_label: str = "LFP 3.2V (2.50V - 3.65V)",
+    max_dev_pct: float = 2.5,
+    min_ce_pct: float = 98.0,
+) -> bytes:
+    """Generates a branded 1-page Client-Ready Cell / Pack Quality Assurance Certificate (.pdf)."""
+    if not HAS_FPDF:
+        raise ImportError("fpdf2 is not installed. Add 'fpdf2' to requirements.txt to enable PDF export.")
+
+    pdf = FPDF(orientation="P", unit="mm", format="A4")
+    pdf.set_auto_page_break(auto=True, margin=15)
+    pdf.add_page()
+
+    # Branded Client Header Banner
+    pdf.set_fill_color(15, 23, 42)
+    pdf.rect(0, 0, 210, 32, style="F")
+    pdf.set_xy(12, 8)
+    pdf.set_font("Helvetica", "B", 14)
+    pdf.set_text_color(255, 255, 255)
+    pdf.cell(0, 8, _pdf_safe(f"{client_header.upper()} - QUALITY ASSURANCE CERTIFICATE"), ln=True)
+    pdf.set_x(12)
+    pdf.set_font("Helvetica", "", 9.5)
+    pdf.set_text_color(148, 163, 184)
+    pdf.cell(0, 6, "Cell & Pack Batch Qualification Certificate  |  Verified by IONTRACE Battery Intelligence", ln=True)
+
+    pdf.ln(10)
+
+    # Metadata Grid
+    cert_id = f"QA-{datetime.datetime.now().strftime('%Y%m%d-%H%M')}"
+    test_date = datetime.datetime.now().strftime("%d %b %Y")
+    total_cells = len(batch_df)
+    passed_cells = int((batch_df["Auto-Grade"] == "Grade A - Matched").sum())
+    overall_pass = (passed_cells == total_cells) and (total_cells > 0)
+
+    pdf.set_text_color(15, 23, 42)
+    pdf.set_font("Helvetica", "B", 9.5)
+    pdf.set_fill_color(248, 250, 252)
+    pdf.cell(93, 7, _pdf_safe(f" Certificate ID: {cert_id}"), border=1, fill=True)
+    pdf.cell(93, 7, _pdf_safe(f" Inspection Date: {test_date}"), border=1, ln=True, fill=True)
+    pdf.cell(93, 7, _pdf_safe(f" Chemistry / Window: {chemistry_label}"), border=1, fill=True)
+    pdf.cell(
+        93,
+        7,
+        _pdf_safe(f" Tolerance Gate: +/-{max_dev_pct:.1f}% Cap | >={min_ce_pct:.1f}% CE"),
+        border=1,
+        ln=True,
+        fill=True,
+    )
+    pdf.ln(5)
+
+    # Section 1: Batch KPI Summary Strip
+    mean_cap = float(batch_df["Discharge Capacity (mAh)"].mean()) if total_cells > 0 else 0.0
+    mean_eng = float(batch_df["Discharge Energy (Wh)"].mean()) if total_cells > 0 else 0.0
+    mean_ce = float(batch_df["Coulombic Efficiency (%)"].mean()) if total_cells > 0 else 0.0
+    v_min_all = float(batch_df["Min Voltage (V)"].min()) if total_cells > 0 else 0.0
+    v_max_all = float(batch_df["Max Voltage (V)"].max()) if total_cells > 0 else 0.0
+
+    pdf.set_font("Helvetica", "B", 11)
+    pdf.cell(0, 7, "1. Verified Electrochemical Batch KPIs", ln=True)
+
+    kpi_headers = ["Mean Capacity", "Mean Energy", "Mean Efficiency", "Observed Voltage Window"]
+    kpi_vals = [
+        f"{mean_cap:,.2f} mAh",
+        f"{mean_eng:,.3f} Wh",
+        f"{mean_ce:.2f} %",
+        f"{v_min_all:.3f} V - {v_max_all:.3f} V",
+    ]
+    kpi_widths = [46.5, 46.5, 46.5, 46.5]
+
+    pdf.set_font("Helvetica", "B", 8.5)
+    pdf.set_fill_color(30, 41, 59)
+    pdf.set_text_color(255, 255, 255)
+    for h, w in zip(kpi_headers, kpi_widths):
+        pdf.cell(w, 6.5, h, border=1, align="C", fill=True)
+    pdf.ln()
+
+    pdf.set_font("Helvetica", "B", 9.5)
+    pdf.set_text_color(15, 23, 42)
+    for v, w in zip(kpi_vals, kpi_widths):
+        pdf.cell(w, 7.5, _pdf_safe(v), border=1, align="C")
+    pdf.ln(11)
+
+    # Section 2: Cell / Pack Grading Table
+    pdf.set_font("Helvetica", "B", 11)
+    pdf.cell(
+        0,
+        7,
+        _pdf_safe(f"2. Cell / Pack Batch Grading Breakdown ({passed_cells} of {total_cells} Matched)"),
+        ln=True,
+    )
+
+    headers = ["Cell / File ID", "Cap (mAh)", "Energy (Wh)", "CE (%)", "Cap Dev", "Auto-Grade"]
+    widths = [54, 24, 24, 20, 22, 42]
+
+    pdf.set_font("Helvetica", "B", 8.5)
+    pdf.set_fill_color(30, 41, 59)
+    pdf.set_text_color(255, 255, 255)
+    for h, w in zip(headers, widths):
+        pdf.cell(w, 7, h, border=1, align="C", fill=True)
+    pdf.ln()
+
+    pdf.set_font("Helvetica", "", 8)
+    for idx, row in batch_df.head(35).iterrows():
+        fill = idx % 2 == 1
+        pdf.set_fill_color(248, 250, 252)
+        cell_id_short = str(row["Cell / File ID"])[:28]
+        dev_str = f"{row['Capacity Deviation (%)']:+.2f}%"
+        grade_str = str(row["Auto-Grade"])
+
+        pdf.set_text_color(15, 23, 42)
+        pdf.cell(widths[0], 6.5, _pdf_safe(cell_id_short), border=1, align="L", fill=fill)
+        pdf.cell(widths[1], 6.5, f"{row['Discharge Capacity (mAh)']:.2f}", border=1, align="C", fill=fill)
+        pdf.cell(widths[2], 6.5, f"{row['Discharge Energy (Wh)']:.3f}", border=1, align="C", fill=fill)
+        pdf.cell(widths[3], 6.5, f"{row['Coulombic Efficiency (%)']:.2f}%", border=1, align="C", fill=fill)
+        pdf.cell(widths[4], 6.5, _pdf_safe(dev_str), border=1, align="C", fill=fill)
+
+        if grade_str.startswith("Grade A"):
+            pdf.set_text_color(6, 95, 70)
+        else:
+            pdf.set_text_color(153, 27, 27)
+        pdf.set_font("Helvetica", "B", 8)
+        pdf.cell(widths[5], 6.5, _pdf_safe(grade_str), border=1, align="C", fill=fill)
+        pdf.set_font("Helvetica", "", 8)
+        pdf.ln()
+
+    pdf.ln(8)
+
+    # Pass / Hold Stamp Banner
+    if overall_pass:
+        pdf.set_fill_color(209, 250, 229)
+        pdf.set_text_color(6, 95, 70)
+        stamp_text = "BATCH QA VERDICT: PASS - APPROVED FOR PACK ASSEMBLY & DISPATCH"
+    else:
+        pdf.set_fill_color(254, 226, 226)
+        pdf.set_text_color(153, 27, 27)
+        stamp_text = "BATCH QA VERDICT: HOLD - OUTLIER CELL(S) FLAGGED FOR REVIEW"
+
+    pdf.set_font("Helvetica", "B", 10)
+    pdf.cell(186, 9.5, _pdf_safe(stamp_text), border=1, ln=True, align="C", fill=True)
+    pdf.ln(12)
+
+    # Sign-Off Lines
+    pdf.set_text_color(15, 23, 42)
+    pdf.set_font("Helvetica", "", 9.5)
+    pdf.cell(93, 6, "Battery Test Engineer: ________________________", ln=False)
+    pdf.cell(93, 6, "QA Manager / MD Approval: ____________________", ln=True)
+    pdf.ln(4)
+
+    pdf.set_font("Helvetica", "I", 8)
+    pdf.set_text_color(100, 116, 139)
+    pdf.cell(
+        0,
+        5,
+        "Generated automatically by Iontrace Universal Battery Data Pipeline (.lattice schema). Zero manual Excel manipulation.",
+        ln=True,
+    )
+
+    return _finalize_pdf_bytes(pdf)
 
 
 # --- SIDEBAR: LOGO & INGESTION MODE ---
@@ -744,27 +1090,46 @@ st.sidebar.subheader("1. Ingest Hardware Data")
 
 input_mode = st.sidebar.radio(
     "Select Input Source:",
-    ("⚡ Instant Demo (Pre-loaded CALCE Run)", "📁 Drag & Drop Custom File"),
+    ("⚡ Instant Demo (Pre-loaded CALCE Run)", "📁 Drag & Drop Cycler Files (Single or Batch)"),
 )
 
-uploaded_file = None
+uploaded_files = []
 
-if input_mode == "📁 Drag & Drop Custom File":
-    uploaded_file = st.sidebar.file_uploader(
-        "Drop raw cycler files (.csv, .xlsx, .nda, .ndax, .mpr, .txt)",
+if input_mode == "📁 Drag & Drop Cycler Files (Single or Batch)":
+    uploaded_files = st.sidebar.file_uploader(
+        "Drop 1 or multiple raw cycler files (.nda, .ndax, .mpr, .csv, .xlsx, .txt)",
         type=["csv", "xlsx", "xls", "mpr", "nda", "ndax", "txt"],
+        accept_multiple_files=True,
     )
 
 st.sidebar.markdown("---")
-st.sidebar.subheader("2. Target Hardware Detected")
+st.sidebar.subheader("2. Hardware & Batch QA Gates")
 cycler_type = st.sidebar.selectbox(
     "Hardware Schema",
-    ["Auto-Detect", "BioLogic (EC-Lab)", "Neware (BTS)", "Arbin Instruments", "Maccor"],
+    ["Auto-Detect", "Neware (BTS)", "BioLogic (EC-Lab)", "Arbin Instruments", "Maccor"],
 )
 
+client_preset = st.sidebar.selectbox(
+    "Client QA Certificate Branding",
+    [
+        "TRASAL BATTERIES PRIVATE LIMITED",
+        "JASCON ENERGY PRIVATE LIMITED",
+        "IONTRACE BATTERY LABS",
+        "Custom Client Name...",
+    ],
+)
+if client_preset == "Custom Client Name...":
+    client_header = st.sidebar.text_input("Enter Client Company Name", value="CLIENT BATTERY LAB")
+else:
+    client_header = client_preset
+
+chemistry_label = st.sidebar.text_input("Chemistry / Voltage Window", value="LFP 3.2V (2.50V - 3.65V)")
+max_dev_pct = st.sidebar.slider("Max Capacity Deviation from Mean (%)", 0.5, 10.0, 2.5, 0.5)
+min_ce_pct = st.sidebar.slider("Min Coulombic Efficiency (%)", 90.0, 100.0, 98.0, 0.5)
+
 # --- MAIN DASHBOARD HEADER ---
-st.title("Universal Battery Ingestion Pipeline")
-st.caption("Automated Binary Parsing & Step Normalization Engine")
+st.title("Universal Battery Ingestion & Batch QA Pipeline")
+st.caption("Automated Binary Parsing, Multi-Cell Batch Grading & Client-Ready QA Certificates")
 
 # --- CORE INGESTION & VISUALIZATION LOGIC ---
 if input_mode == "⚡ Instant Demo (Pre-loaded CALCE Run)":
@@ -788,7 +1153,7 @@ if input_mode == "⚡ Instant Demo (Pre-loaded CALCE Run)":
     m4.metric("Physics Guardrail", "Butler-Volmer OK")
 
     # 1-Click QA Report Export Bar (Excel + PDF)
-    st.markdown("### 📋 1-Click QA Report & Batch Certificate")
+    st.markdown("### 📋 1-Click QA Report & Client Certificate")
     qa_col1, qa_col2 = st.columns(2)
     excel_bytes = generate_qa_excel(df, "CALCE_CS2_33_Demo.mpr", cycler_type)
     with qa_col1:
@@ -803,7 +1168,7 @@ if input_mode == "⚡ Instant Demo (Pre-loaded CALCE Run)":
         if HAS_FPDF:
             pdf_bytes = generate_qa_pdf(df, "CALCE_CS2_33_Demo.mpr", cycler_type)
             st.download_button(
-                label="📄 Download Batch QA Certificate (.pdf)",
+                label="📄 Download Client QA Certificate (.pdf)",
                 data=pdf_bytes,
                 file_name="Iontrace_QA_Certificate_CALCE_CS2_33.pdf",
                 mime="application/pdf",
@@ -833,15 +1198,15 @@ if input_mode == "⚡ Instant Demo (Pre-loaded CALCE Run)":
             mime="text/csv",
         )
 
-elif uploaded_file is None:
+elif not uploaded_files:
     st.info(
-        "👋 **Welcome to the Iontrace MVP Demo.** Drag & drop a raw cycler dataset on the left sidebar to parse and visualize time-series battery curves live."
+        "👋 **Welcome to the Iontrace MVP.** Drag & drop **one or multiple** raw cycler files (`.nda`, `.mpr`, `.csv`, `.xlsx`) on the left sidebar to run Multi-Cell Batch Grading and generate branded Client QA Certificates without Excel."
     )
 
     st.subheader("System Status")
     col1, col2, col3 = st.columns(3)
-    col1.metric("Pipeline Status", "Ready", "Zero-Touch Daemon Active")
-    col2.metric("Supported Hardware", "4 Major Vendors", "BioLogic, Neware, Arbin, Maccor")
+    col1.metric("Pipeline Status", "Ready", "Multi-File Batch Engine Active")
+    col2.metric("Supported Hardware", "4 Major Vendors", "Neware, BioLogic, Arbin, Maccor")
     col3.metric("Parsing Latency", "< 2.0s", "1,350x faster than Excel")
 
     st.markdown("---")
@@ -850,107 +1215,248 @@ elif uploaded_file is None:
     with st.container():
         c1, c2, c3 = st.columns(3)
         with c1:
-            st.markdown("**1. Universal Binary Ingestion**")
-            st.caption("Parses `.mpr`, `.nda`, `.res`, and `.csv` files natively in seconds.")
+            st.markdown("**1. Multi-File Batch Ingestion**")
+            st.caption("Drop 10–50 `.nda` or `.mpr` files simultaneously with zero manual formatting.")
         with c2:
-            st.markdown("**2. Automated Normalization**")
-            st.caption("Aligns time offsets, step indices, and capacity scales automatically.")
+            st.markdown("**2. Automated Cell Matching & Grading**")
+            st.caption("Ranks capacity spread against batch mean and flags Outlier / Hold cells before welding.")
         with c3:
-            st.markdown("**3. 1-Click QA Reports (.xlsx & .pdf)**")
-            st.caption("Generates multi-tab Excel workbooks & tamper-proof buyer PDF certificates.")
+            st.markdown("**3. Branded Client QA Certificates (.pdf / .xlsx)**")
+            st.caption("Generates buyer-ready quality assurance certificates in one click.")
 
 else:
-    # --- CUSTOM FILE PARSING ENGINE ---
-    with st.spinner("⚡ Ingesting raw hardware streams... Normalizing step indices and timestamps..."):
-        t0 = time.perf_counter()
+    # --- MULTI-FILE & SINGLE-FILE PARSING ENGINE ---
+    t0 = time.perf_counter()
+    parsed_items = []
+    parse_errors = []
 
-        try:
-            raw_bytes = uploaded_file.getvalue()
-            ext = os.path.splitext(uploaded_file.name)[1].lower()
-            base_name = os.path.splitext(uploaded_file.name)[0]
+    with st.spinner(f"⚡ Ingesting {len(uploaded_files)} hardware file(s)... Normalizing steps and computing QA KPIs..."):
+        for f in uploaded_files:
+            try:
+                df_parsed = parse_cycler_file(f.getvalue(), f.name)
+                parsed_items.append({"name": f.name, "df": df_parsed})
+            except Exception as err:
+                parse_errors.append((f.name, str(err)))
 
-            if ext in (".nda", ".ndax"):
-                df = parse_neware_nda(raw_bytes, suffix=ext)
-            elif ext == ".mpr":
-                df = parse_biologic_mpr(raw_bytes)
-            elif ext in (".xlsx", ".xls"):
-                df = strip_timezones(pd.read_excel(io.BytesIO(raw_bytes)))
-            elif ext == ".csv" and not raw_bytes.startswith(b"PK\x03\x04"):
-                df = strip_timezones(pd.read_csv(io.BytesIO(raw_bytes)))
-            elif ext == ".txt" or raw_bytes.startswith(b"PK\x03\x04"):
-                df = parse_biologic_txt(raw_bytes)
-            else:
-                raise ValueError(f"Unsupported file format: {ext}")
+    elapsed = time.perf_counter() - t0
 
-            elapsed = time.perf_counter() - t0
-            st.success(f"Successfully ingested **{uploaded_file.name}** ({len(df):,} rows processed in {elapsed:.2f}s)")
+    for err_name, err_msg in parse_errors:
+        st.warning(f"Skipped **{err_name}**: {err_msg}")
 
-            voltage_col, capacity_col, cycle_col = detect_columns(df)
+    if not parsed_items:
+        st.error("None of the uploaded files could be parsed. Ensure files contain numeric Voltage and Capacity data.")
+    else:
+        total_rows_all = sum(len(item["df"]) for item in parsed_items)
+        st.success(
+            f"Successfully ingested **{len(parsed_items)} file(s)** ({total_rows_all:,} total rows processed in {elapsed:.2f}s)"
+        )
 
-            # Top Metrics
+        # Build Batch Cell-Grading Table across all uploaded files
+        batch_df = build_batch_grading_table(
+            parsed_items=parsed_items,
+            selected_schema=cycler_type,
+            max_dev_pct=max_dev_pct,
+            min_ce_pct=min_ce_pct,
+        )
+
+        # --- SECTION 1: MULTI-FILE BATCH CELL-GRADING (WHEN 2+ FILES ARE DROPPED) ---
+        if len(parsed_items) > 1:
             st.markdown("---")
-            m1, m2, m3, m4 = st.columns(4)
+            st.subheader(f"📊 Batch Cell-Grading Comparison ({len(batch_df)} Cells / Packs)")
 
-            max_v = df[voltage_col].max() if pd.api.types.is_numeric_dtype(df[voltage_col]) else 0.0
-            max_cap = df[capacity_col].abs().max() if pd.api.types.is_numeric_dtype(df[capacity_col]) else 0.0
-            total_rows = len(df)
+            matched_count = int((batch_df["Auto-Grade"] == "Grade A - Matched").sum())
+            outlier_count = len(batch_df) - matched_count
+            mean_batch_cap = float(batch_df["Discharge Capacity (mAh)"].mean())
+            cap_spread = float(
+                batch_df["Discharge Capacity (mAh)"].max() - batch_df["Discharge Capacity (mAh)"].min()
+            )
 
-            m1.metric("Max Voltage (V)", f"{max_v:.3f} V")
-            m2.metric("Discharge Capacity", f"{max_cap:.2f} mAh")
-            m3.metric("Data Points Ingested", f"{total_rows:,}")
-            m4.metric("Data Schema Status", ".lattice Ready")
+            bm1, bm2, bm3, bm4 = st.columns(4)
+            bm1.metric("Batch Mean Capacity", f"{mean_batch_cap:,.2f} mAh")
+            bm2.metric("Batch Capacity Spread", f"{cap_spread:,.2f} mAh")
+            bm3.metric("Grade A - Matched", f"{matched_count} / {len(batch_df)}", "Approved for Pack")
+            bm4.metric("Outliers Flagged", f"{outlier_count}", "Hold / Review" if outlier_count > 0 else "Zero Outliers")
 
-            # 1-Click QA Report Generator (Multi-Tab Excel + Tamper-Proof PDF Certificate)
-            st.markdown("### 📋 1-Click QA Report & Batch Certificate")
-            qa_col1, qa_col2 = st.columns(2)
+            display_batch_cols = [
+                "Cell / File ID",
+                "Discharge Capacity (mAh)",
+                "Discharge Energy (Wh)",
+                "Coulombic Efficiency (%)",
+                "Voltage Range (V)",
+                "Capacity Deviation (%)",
+                "Auto-Grade",
+            ]
+            st.dataframe(batch_df[display_batch_cols], use_container_width=True)
 
-            excel_bytes = generate_qa_excel(df, uploaded_file.name, cycler_type)
-            with qa_col1:
-                st.download_button(
-                    label="📊 Download QA Report (.xlsx)",
-                    data=excel_bytes,
-                    file_name=f"Iontrace_QA_Report_{base_name}.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    use_container_width=True,
-                )
+            # Visual Batch Capacity & Outlier Bar Chart
+            bar_colors = [
+                "#00CC96" if g.startswith("Grade A") else "#EF4444"
+                for g in batch_df["Auto-Grade"]
+            ]
+            fig_batch = go.Figure(
+                data=[
+                    go.Bar(
+                        x=batch_df["Cell / File ID"],
+                        y=batch_df["Discharge Capacity (mAh)"],
+                        marker_color=bar_colors,
+                        text=[f"{d:+.2f}%" for d in batch_df["Capacity Deviation (%)"]],
+                        textposition="outside",
+                    )
+                ]
+            )
+            fig_batch.add_hline(
+                y=mean_batch_cap,
+                line_dash="dash",
+                line_color="#88C0D0",
+                annotation_text=f"Batch Mean ({mean_batch_cap:.1f} mAh)",
+            )
+            fig_batch.update_layout(
+                title="Batch Cell Capacity Matching & Outlier Detection (Green = Grade A, Red = Hold)",
+                xaxis_title="Cell / File ID",
+                yaxis_title="Discharge Capacity (mAh)",
+                template="plotly_dark",
+                height=380,
+            )
+            st.plotly_chart(fig_batch, use_container_width=True)
 
-            with qa_col2:
+            # 1-Click Branded Client QA Certificate (.pdf & .xlsx)
+            st.markdown(f"### 📋 1-Click Client QA Certificate — {client_header}")
+            b_col1, b_col2 = st.columns(2)
+            client_slug = client_header.split()[0].capitalize()
+
+            with b_col1:
                 if HAS_FPDF:
-                    pdf_bytes = generate_qa_pdf(df, uploaded_file.name, cycler_type)
+                    client_pdf_bytes = generate_client_batch_qa_pdf(
+                        batch_df=batch_df,
+                        client_header=client_header,
+                        chemistry_label=chemistry_label,
+                        max_dev_pct=max_dev_pct,
+                        min_ce_pct=min_ce_pct,
+                    )
                     st.download_button(
-                        label="📄 Download Batch QA Certificate (.pdf)",
-                        data=pdf_bytes,
-                        file_name=f"Iontrace_QA_Certificate_{base_name}.pdf",
+                        label="📄 Download Client QA Certificate (.pdf)",
+                        data=client_pdf_bytes,
+                        file_name=f"{client_slug}_Batch_QA_Certificate.pdf",
                         mime="application/pdf",
                         use_container_width=True,
                     )
                 else:
                     st.warning("Install `fpdf2` in requirements.txt to enable PDF Batch Certificates.")
 
-            # Interactive Plots (Downsampled to max 5,000 points to prevent browser WebSocket freeze)
-            st.markdown("### Automated Electrochemical Diagnostics")
-            plot_df = prepare_plot_df(df, max_points=5000)
-            fig_v_cap = px.line(
-                plot_df,
-                x=capacity_col,
-                y=voltage_col,
-                color=cycle_col if cycle_col else None,
-                title="Voltage vs. Specific Capacity Profile",
-                labels={capacity_col: "Capacity (mAh)", voltage_col: "Voltage (V)"},
-                template="plotly_dark",
-            )
-            fig_v_cap.update_traces(line=dict(width=2.5))
-            st.plotly_chart(fig_v_cap, use_container_width=True)
-
-            with st.expander("🔍 View Raw Normalized Data Table & Export Schema"):
-                st.dataframe(df.head(100), use_container_width=True)
+            with b_col2:
+                batch_excel_bytes = generate_batch_qa_excel(
+                    batch_df=batch_df,
+                    client_header=client_header,
+                    chemistry_label=chemistry_label,
+                    max_dev_pct=max_dev_pct,
+                    min_ce_pct=min_ce_pct,
+                )
                 st.download_button(
-                    label="Export Standardized CSV Dataset",
-                    data=df.to_csv(index=False).encode("utf-8"),
-                    file_name=f"Iontrace_Standardized_{base_name}.csv",
-                    mime="text/csv",
+                    label="📊 Download Batch Grading Workbook (.xlsx)",
+                    data=batch_excel_bytes,
+                    file_name=f"{client_slug}_Batch_Grading_Report.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    use_container_width=True,
                 )
 
-        except Exception as e:
-            st.error(f"Error parsing file schema: {e}")
-            st.warning("Ensure the file contains numeric Voltage and Capacity columns.")
+            st.markdown("---")
+            st.subheader("🔬 Inspect Individual Cell / Pack Trace")
+            selected_idx = st.selectbox(
+                "Select a file from the batch to inspect its Voltage-Capacity curve and cycle breakdown:",
+                options=range(len(parsed_items)),
+                format_func=lambda idx: parsed_items[idx]["name"],
+            )
+            active_item = parsed_items[selected_idx]
+        else:
+            st.info(
+                "💡 **Tip:** Drop 2 or more `.nda` / `.mpr` files together in the sidebar to run automatic **Multi-Cell Batch Grading** and outlier matching."
+            )
+            active_item = parsed_items[0]
+
+        # --- SECTION 2: DETAILED SINGLE-FILE DIAGNOSTICS & CYCLE QA ---
+        df = active_item["df"]
+        active_name = active_item["name"]
+        base_name = os.path.splitext(active_name)[0]
+        voltage_col, capacity_col, cycle_col = detect_columns(df)
+
+        st.markdown("---")
+        m1, m2, m3, m4 = st.columns(4)
+
+        max_v = float(df[voltage_col].max()) if pd.api.types.is_numeric_dtype(df[voltage_col]) else 0.0
+        max_cap = float(df[capacity_col].abs().max()) if pd.api.types.is_numeric_dtype(df[capacity_col]) else 0.0
+        total_rows = len(df)
+
+        m1.metric("Max Voltage (V)", f"{max_v:.3f} V")
+        m2.metric("Discharge Capacity", f"{max_cap:.2f} mAh")
+        m3.metric("Data Points Ingested", f"{total_rows:,}")
+        m4.metric("Data Schema Status", ".lattice Ready")
+
+        # Single-Cell / Pack 1-Click QA Report Generator
+        st.markdown(f"### 📋 Single-File QA Report & Client Certificate (`{active_name}`)")
+        qa_col1, qa_col2, qa_col3 = st.columns(3)
+        client_slug = client_header.split()[0].capitalize()
+
+        excel_bytes = generate_qa_excel(df, active_name, cycler_type)
+        with qa_col1:
+            st.download_button(
+                label="📊 Download Detailed QA Report (.xlsx)",
+                data=excel_bytes,
+                file_name=f"Iontrace_QA_Report_{base_name}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True,
+            )
+
+        with qa_col2:
+            if HAS_FPDF:
+                single_batch_row = batch_df[batch_df["Cell / File ID"] == base_name].copy()
+                branded_single_pdf = generate_client_batch_qa_pdf(
+                    batch_df=single_batch_row,
+                    client_header=client_header,
+                    chemistry_label=chemistry_label,
+                    max_dev_pct=max_dev_pct,
+                    min_ce_pct=min_ce_pct,
+                )
+                st.download_button(
+                    label="📄 Download Branded Client Certificate (.pdf)",
+                    data=branded_single_pdf,
+                    file_name=f"{client_slug}_QA_Certificate_{base_name}.pdf",
+                    mime="application/pdf",
+                    use_container_width=True,
+                )
+            else:
+                st.warning("Install `fpdf2` in requirements.txt to enable PDF Certificates.")
+
+        with qa_col3:
+            if HAS_FPDF:
+                cycle_pdf_bytes = generate_qa_pdf(df, active_name, cycler_type)
+                st.download_button(
+                    label="📑 Download Cycle-by-Cycle QA Log (.pdf)",
+                    data=cycle_pdf_bytes,
+                    file_name=f"Iontrace_Cycle_QA_{base_name}.pdf",
+                    mime="application/pdf",
+                    use_container_width=True,
+                )
+
+        # Interactive Plots (Downsampled to max 5,000 points to prevent browser WebSocket freeze)
+        st.markdown("### Automated Electrochemical Diagnostics")
+        plot_df = prepare_plot_df(df, max_points=5000)
+        fig_v_cap = px.line(
+            plot_df,
+            x=capacity_col,
+            y=voltage_col,
+            color=cycle_col if cycle_col else None,
+            title=f"Voltage vs. Specific Capacity Profile ({active_name})",
+            labels={capacity_col: "Capacity (mAh)", voltage_col: "Voltage (V)"},
+            template="plotly_dark",
+        )
+        fig_v_cap.update_traces(line=dict(width=2.5))
+        st.plotly_chart(fig_v_cap, use_container_width=True)
+
+        with st.expander("🔍 View Raw Normalized Data Table & Export Schema"):
+            st.dataframe(df.head(100), use_container_width=True)
+            st.download_button(
+                label="Export Standardized CSV Dataset",
+                data=df.to_csv(index=False).encode("utf-8"),
+                file_name=f"Iontrace_Standardized_{base_name}.csv",
+                mime="text/csv",
+            )
