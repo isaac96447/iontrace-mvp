@@ -455,12 +455,20 @@ def compute_qa_analytics(df: pd.DataFrame, file_name: str, selected_schema: str)
         else:
             ce_pct = np.nan
 
-        # Discharge Energy (Wh)
+        # Discharge Energy (Wh) with mWh-to-Wh unit normalization & physics upper-bound guardrail
         dchg_energy_wh = np.nan
         if dchg_energy_col and dchg_energy_col in grp.columns:
             val = pd.to_numeric(grp[dchg_energy_col], errors="coerce").abs().max()
             if pd.notna(val):
-                dchg_energy_wh = float(val)
+                raw_e = float(val)
+                col_low = str(dchg_energy_col).lower()
+                v_ceil = max(c_max_v if pd.notna(c_max_v) else 5.0, 5.0)
+                max_phys_wh = (max_dchg / 1000.0) * v_ceil * 1.2 if max_dchg > 0 else np.inf
+                if ("mwh" in col_low) or ("mw.h" in col_low) or (raw_e > max_phys_wh):
+                    dchg_energy_wh = raw_e / 1000.0
+                else:
+                    dchg_energy_wh = raw_e
+
         if pd.isna(dchg_energy_wh):
             if dchg_cap_col and dchg_cap_col in grp.columns:
                 q_series = pd.to_numeric(grp[dchg_cap_col], errors="coerce").abs()
@@ -493,13 +501,15 @@ def compute_qa_analytics(df: pd.DataFrame, file_name: str, selected_schema: str)
                     v_dchg_mean = float(gv.mean())
                 dchg_energy_wh = float((max_dchg / 1000.0) * v_dchg_mean)
 
+        clean_energy_wh = round(abs(dchg_energy_wh), 4) if pd.notna(dchg_energy_wh) else 0.0
+
         cycle_records.append(
             {
                 "Cycle_Index": int(cyc_id),
                 "Max_Charge_Capacity (mAh)": round(max_chg, 3),
                 "Max_Discharge_Capacity (mAh)": round(max_dchg, 3),
                 "Coulombic_Efficiency (%)": round(ce_pct, 2) if pd.notna(ce_pct) else None,
-                "Discharge_Energy (Wh)": round(dchg_energy_wh, 4) if pd.notna(dchg_energy_wh) else 0.0,
+                "Discharge_Energy (Wh)": clean_energy_wh,
                 "Min_Voltage (V)": round(c_min_v, 4) if pd.notna(c_min_v) else None,
                 "Max_Voltage (V)": round(c_max_v, 4) if pd.notna(c_max_v) else None,
             }
