@@ -1437,14 +1437,27 @@ else:
                     use_container_width=True,
                 )
 
-        # Interactive Plots (Downsampled to max 5,000 points to prevent browser WebSocket freeze)
+        # Interactive Plots (Filter Rest steps before downsampling to prevent horizontal flyback lines)
         st.markdown("### Automated Electrochemical Diagnostics")
-        plot_df = prepare_plot_df(df, max_points=5000)
+        vq_source = df.copy()
+        if "Status" in vq_source.columns:
+            vq_source = vq_source[~vq_source["Status"].astype(str).str.lower().str.contains("rest", na=False)]
+        if vq_source.empty:
+            vq_source = df.copy()
+
+        plot_df = prepare_plot_df(vq_source, max_points=5000)
+        step_group_col = next(
+            (c for c in ("Step_Index", "Step") if c in plot_df.columns),
+            cycle_col,
+        )
+        trace_color_col = "Status" if "Status" in plot_df.columns else cycle_col
+
         fig_v_cap = px.line(
             plot_df,
             x=capacity_col,
             y=voltage_col,
-            color=cycle_col if cycle_col else None,
+            color=trace_color_col if trace_color_col else None,
+            line_group=step_group_col if step_group_col else None,
             title=f"Voltage vs. Specific Capacity Profile ({active_name})",
             labels={capacity_col: "Capacity (mAh)", voltage_col: "Voltage (V)"},
             template="plotly_dark",
