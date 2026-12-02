@@ -357,6 +357,102 @@ def detect_hardware_schema(file_name: str, df: pd.DataFrame, selected_schema: st
     return "Standardized CSV / Tabular Schema"
 
 
+def compute_dcir_mohm(
+    df: pd.DataFrame,
+    min_delta_i_amp: float = 0.05,
+    pulse_window_sec: float = 10.0,
+) -> float:
+    """
+    Calculates median cell DC Internal Resistance (DCIR in mOhm) from current-step transitions
+    in normalized cycler time-series logs. Automatically handles mA vs. A current columns.
+    """
+    if df is None or len(df) < 3:
+        return np.nan
+
+    voltage_col, _, _ = detect_columns(df)
+    cols_lower = {str(c).lower(): c for c in df.columns}
+
+    current_col = next(
+        (
+            cols_lower[k]
+            for k in [
+                "current (ma)",
+                "current_ma",
+                "i/ma",
+                "<i >/ma",
+                "<i>/ma",
+                "current(ma)",
+                "current (a)",
+                "current_a",
+                "current(a)",
+                "current",
+            ]
+            if k in cols_lower
+        ),
+        next((c for c in df.columns if "curr" in str(c).lower() or str(c).lower().startswith("i/")), None),
+    )
+    time_col = next(
+        (cols_lower[k] for k in ["time (s)", "time_s", "time/s", "time", "test_time(s)"] if k in cols_lower),
+        next((c for c in df.columns if "time" in str(c).lower()), None),
+    )
+
+    if voltage_col not in df.columns or current_col is None or current_col not in df.columns:
+        return np.nan
+
+    sub_cols = [voltage_col, current_col] + ([time_col] if time_col and time_col in df.columns else [])
+    work = df[sub_cols].copy()
+    work[voltage_col] = pd.to_numeric(work[voltage_col], errors="coerce")
+    work[current_col] = pd.to_numeric(work[current_col], errors="coerce")
+    if time_col and time_col in work.columns:
+        work[time_col] = pd.to_numeric(work[time_col], errors="coerce")
+
+    work = work.dropna(subset=[voltage_col, current_col])
+    if len(work) < 3:
+        return np.nan
+
+    v = work[voltage_col].to_numpy(dtype=float)
+    i_raw = work[current_col].to_numpy(dtype=float)
+
+    # Normalize current to Amperes (mA -> A when unit indicates mA)
+    curr_low = str(current_col).lower()
+    is_ma = ("ma" in curr_low) and ("(a)" not in curr_low) and ("_a" not in curr_low)
+    i_amp = (i_raw / 1000.0) if is_ma else i_raw
+
+    if time_col and time_col in work.columns and work[time_col].notna().sum() >= 3:
+        t = work[time_col].ffill().bfill().to_numpy(dtype=float)
+    else:
+        t = np.arange(len(work), dtype=float)
+
+    di = np.diff(i_amp)
+    step_indices = np.where(np.abs(di) >= min_delta_i_amp)[0]
+    if len(step_indices) == 0:
+        return np.nan
+
+    dcir_samples = []
+    for idx in step_indices:
+        # Focus on rest-to-load or current step-ups
+        if abs(i_amp[idx + 1]) <= abs(i_amp[idx]):
+            continue
+
+        t0 = t[idx + 1]
+        within_window = np.where((t >= t0) & (t <= t0 + pulse_window_sec))[0]
+        end_idx = int(within_window[-1]) if len(within_window) > 0 else int(idx + 1)
+
+        delta_i = abs(i_amp[end_idx] - i_amp[idx])
+        delta_v = abs(v[end_idx] - v[idx])
+
+        if delta_i >= min_delta_i_amp and delta_v > 0:
+            r_mohm = (delta_v / delta_i) * 1000.0
+            # Physical guardrail: reject probe disconnects or sensor spikes (> 500 mOhm)
+            if 0.1 <= r_mohm <= 500.0:
+                dcir_samples.append(r_mohm)
+
+    if not dcir_samples:
+        return np.nan
+
+    return round(float(np.median(dcir_samples)), 2)
+
+
 def compute_qa_analytics(df: pd.DataFrame, file_name: str, selected_schema: str):
     """Computes Executive Summary metrics and Cycle-by-Cycle QA diagnostics."""
     voltage_col, capacity_col, cycle_col = detect_columns(df)
@@ -394,6 +490,9 @@ def compute_qa_analytics(df: pd.DataFrame, file_name: str, selected_schema: str)
         peak_i_str = f"{peak_i:,.2f} mA"
     else:
         peak_i_str = "N/A (No Current Column)"
+
+    dcir_mohm = compute_dcir_mohm(df)
+    dcir_str = f"{dcir_mohm:.2f} mOhm" if pd.notna(dcir_mohm) else "N/A (No Current Step)"
 
     # Automatic Voltage Window Check (standard Li-ion / Na-ion laboratory safety window: 1.50 V to 4.50 V)
     if v_series.dropna().empty:
@@ -527,6 +626,7 @@ def compute_qa_analytics(df: pd.DataFrame, file_name: str, selected_schema: str)
         ("Max Voltage (V)", round(max_v, 4)),
         ("Average Voltage (V)", round(avg_v, 4)),
         ("Peak Current", peak_i_str),
+        ("DC Internal Resistance (DCIR)", dcir_str),
         ("Voltage Window QA Check", voltage_status),
     ]
     exec_summary_df = pd.DataFrame(exec_rows, columns=["Metric", "Value"])
@@ -539,8 +639,10 @@ def build_batch_grading_table(
     selected_schema: str,
     max_dev_pct: float = 2.5,
     min_ce_pct: float = 98.0,
+    max_dcir_dev_pct: float = 5.0,
+    max_dcir_mohm: float | None = None,
 ) -> pd.DataFrame:
-    """Computes Multi-Cell Batch Grading KPIs and assigns Grade A vs. Outlier / Hold."""
+    """Computes Multi-Cell Batch Grading KPIs across Capacity & DCIR and assigns Grade A vs. Hold."""
     records = []
     for item in parsed_items:
         fname = item["name"]
@@ -549,6 +651,7 @@ def build_batch_grading_table(
 
         dchg_cap = float(cyc_df["Max_Discharge_Capacity (mAh)"].max()) if not cyc_df.empty else 0.0
         dchg_eng = float(cyc_df["Discharge_Energy (Wh)"].max()) if not cyc_df.empty else 0.0
+        dcir_val = compute_dcir_mohm(df)
 
         valid_ce = cyc_df["Coulombic_Efficiency (%)"].dropna() if not cyc_df.empty else pd.Series(dtype=float)
         ce_val = float(valid_ce.mean()) if not valid_ce.empty else 100.0
@@ -564,6 +667,7 @@ def build_batch_grading_table(
                 "Cycles": int(len(cyc_df)),
                 "Discharge Capacity (mAh)": round(dchg_cap, 2),
                 "Discharge Energy (Wh)": round(dchg_eng, 3),
+                "DCIR (mΩ)": dcir_val,
                 "Coulombic Efficiency (%)": round(ce_val, 2),
                 "Min Voltage (V)": round(min_v, 3),
                 "Max Voltage (V)": round(max_v, 3),
@@ -581,10 +685,33 @@ def build_batch_grading_table(
     else:
         batch_df["Capacity Deviation (%)"] = 0.0
 
+    valid_dcir = batch_df["DCIR (mΩ)"].dropna() if not batch_df.empty else pd.Series(dtype=float)
+    mean_dcir = float(valid_dcir.mean()) if not valid_dcir.empty else np.nan
+    if pd.notna(mean_dcir) and mean_dcir > 0:
+        batch_df["DCIR Dev (%)"] = (
+            ((batch_df["DCIR (mΩ)"] - mean_dcir) / mean_dcir) * 100.0
+        ).round(2)
+    else:
+        batch_df["DCIR Dev (%)"] = np.nan
+
     def classify_cell(row):
         cap_ok = abs(row["Capacity Deviation (%)"]) <= max_dev_pct
         ce_ok = row["Coulombic Efficiency (%)"] >= min_ce_pct
-        return "Grade A - Matched" if (cap_ok and ce_ok) else "Outlier / Hold"
+
+        dcir_ok = True
+        if pd.notna(row["DCIR (mΩ)"]):
+            if pd.notna(row["DCIR Dev (%)"]) and row["DCIR Dev (%)"] > max_dcir_dev_pct:
+                dcir_ok = False
+            if max_dcir_mohm is not None and row["DCIR (mΩ)"] > max_dcir_mohm:
+                dcir_ok = False
+
+        if cap_ok and ce_ok and dcir_ok:
+            return "Grade A - Matched"
+        if (not (cap_ok and ce_ok)) and (not dcir_ok):
+            return "Dual Outlier - Hold"
+        if not dcir_ok:
+            return "High DCIR - Hold"
+        return "Outlier / Hold"
 
     batch_df["Auto-Grade"] = batch_df.apply(classify_cell, axis=1)
     return batch_df
@@ -594,6 +721,8 @@ def _pdf_safe(text: str) -> str:
     """Sanitizes Unicode characters into clean Latin-1 ASCII equivalents for PDF generation."""
     cleaned = (
         str(text)
+        .replace("mΩ", "mOhm")
+        .replace("Ω", "Ohm")
         .replace("±", "+/-")
         .replace("≥", ">=")
         .replace("≤", "<=")
@@ -732,8 +861,10 @@ def generate_batch_qa_excel(
     chemistry_label: str,
     max_dev_pct: float,
     min_ce_pct: float,
+    max_dcir_dev_pct: float = 5.0,
+    max_dcir_mohm: float | None = None,
 ) -> bytes:
-    """Generates a multi-cell Batch Cell-Grading Excel workbook (.xlsx) for buyer sign-off."""
+    """Generates a multi-cell Batch Cell-Grading Excel workbook (.xlsx) with Capacity & DCIR for buyer sign-off."""
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="xlsxwriter") as writer:
         workbook = writer.book
@@ -768,16 +899,19 @@ def generate_batch_qa_excel(
             "Hardware Schema",
             "Cycles",
             "Discharge Capacity (mAh)",
+            "Capacity Deviation (%)",
+            "DCIR (mΩ)",
+            "DCIR Dev (%)",
             "Discharge Energy (Wh)",
             "Coulombic Efficiency (%)",
             "Voltage Range (V)",
-            "Capacity Deviation (%)",
             "Auto-Grade",
         ]
         clean_batch = batch_df[export_cols].copy()
         clean_batch.to_excel(writer, sheet_name="Batch_Cell_Grading", index=False, startrow=3)
         ws = writer.sheets["Batch_Cell_Grading"]
 
+        ceiling_note = f" (Max {max_dcir_mohm:.1f} mΩ)" if max_dcir_mohm is not None else ""
         ws.merge_range(
             0, 0, 0, len(export_cols) - 1,
             f"{client_header.upper()} - BATCH CELL-GRADING & QA REPORT (VERIFIED BY IONTRACE)",
@@ -785,7 +919,7 @@ def generate_batch_qa_excel(
         )
         ws.merge_range(
             1, 0, 1, len(export_cols) - 1,
-            f"Chemistry: {chemistry_label} | Acceptance Gate: +/-{max_dev_pct:.1f}% Cap Deviation, >={min_ce_pct:.1f}% CE",
+            f"Chemistry: {chemistry_label} | Gates: +/-{max_dev_pct:.1f}% Cap Dev, <=+{max_dcir_dev_pct:.1f}% DCIR Dev{ceiling_note}, >={min_ce_pct:.1f}% CE",
             subtitle_fmt,
         )
         ws.set_row(0, 28)
@@ -798,7 +932,9 @@ def generate_batch_qa_excel(
         for r_idx in range(len(clean_batch)):
             for c_idx, col_name in enumerate(export_cols):
                 val = clean_batch.iloc[r_idx, c_idx]
-                if col_name == "Auto-Grade":
+                if pd.isna(val):
+                    ws.write(r_idx + 4, c_idx, "N/A", cell_fmt)
+                elif col_name == "Auto-Grade":
                     fmt = pass_fmt if str(val).startswith("Grade A") else hold_fmt
                     ws.write(r_idx + 4, c_idx, val, fmt)
                 else:
@@ -935,8 +1071,10 @@ def generate_client_batch_qa_pdf(
     chemistry_label: str = "LFP 3.2V (2.50V - 3.65V)",
     max_dev_pct: float = 2.5,
     min_ce_pct: float = 98.0,
+    max_dcir_dev_pct: float = 5.0,
+    max_dcir_mohm: float | None = None,
 ) -> bytes:
-    """Generates a branded 1-page Client-Ready Cell / Pack Quality Assurance Certificate (.pdf)."""
+    """Generates a branded 1-page Client-Ready Cell / Pack Quality Assurance Certificate (.pdf) with Capacity & DCIR."""
     if not HAS_FPDF:
         raise ImportError("fpdf2 is not installed. Add 'fpdf2' to requirements.txt to enable PDF export.")
 
@@ -965,8 +1103,12 @@ def generate_client_batch_qa_pdf(
     passed_cells = int((batch_df["Auto-Grade"] == "Grade A - Matched").sum())
     overall_pass = (passed_cells == total_cells) and (total_cells > 0)
 
+    dcir_gate_str = f"<=+{max_dcir_dev_pct:.1f}% DCIR"
+    if max_dcir_mohm is not None:
+        dcir_gate_str += f" (<={max_dcir_mohm:.1f}mOhm)"
+
     pdf.set_text_color(15, 23, 42)
-    pdf.set_font("Helvetica", "B", 9.5)
+    pdf.set_font("Helvetica", "B", 9)
     pdf.set_fill_color(248, 250, 252)
     pdf.cell(93, 7, _pdf_safe(f" Certificate ID: {cert_id}"), border=1, fill=True)
     pdf.cell(93, 7, _pdf_safe(f" Inspection Date: {test_date}"), border=1, ln=True, fill=True)
@@ -974,16 +1116,18 @@ def generate_client_batch_qa_pdf(
     pdf.cell(
         93,
         7,
-        _pdf_safe(f" Tolerance Gate: +/-{max_dev_pct:.1f}% Cap | >={min_ce_pct:.1f}% CE"),
+        _pdf_safe(f" Gates: +/-{max_dev_pct:.1f}% Cap | {dcir_gate_str} | >={min_ce_pct:.1f}% CE"),
         border=1,
         ln=True,
         fill=True,
     )
     pdf.ln(5)
 
-    # Section 1: Batch KPI Summary Strip
+    # Section 1: Batch KPI Summary Strip (including Mean DCIR)
     mean_cap = float(batch_df["Discharge Capacity (mAh)"].mean()) if total_cells > 0 else 0.0
     mean_eng = float(batch_df["Discharge Energy (Wh)"].mean()) if total_cells > 0 else 0.0
+    valid_dcir = batch_df["DCIR (mΩ)"].dropna() if (total_cells > 0 and "DCIR (mΩ)" in batch_df.columns) else pd.Series(dtype=float)
+    mean_dcir_str = f"{float(valid_dcir.mean()):.2f} mOhm" if not valid_dcir.empty else "N/A"
     mean_ce = float(batch_df["Coulombic Efficiency (%)"].mean()) if total_cells > 0 else 0.0
     v_min_all = float(batch_df["Min Voltage (V)"].min()) if total_cells > 0 else 0.0
     v_max_all = float(batch_df["Max Voltage (V)"].max()) if total_cells > 0 else 0.0
@@ -991,14 +1135,15 @@ def generate_client_batch_qa_pdf(
     pdf.set_font("Helvetica", "B", 11)
     pdf.cell(0, 7, "1. Verified Electrochemical Batch KPIs", ln=True)
 
-    kpi_headers = ["Mean Capacity", "Mean Energy", "Mean Efficiency", "Observed Voltage Window"]
+    kpi_headers = ["Mean Capacity", "Mean Energy", "Mean DCIR", "Mean CE", "Voltage Window"]
     kpi_vals = [
         f"{mean_cap:,.2f} mAh",
         f"{mean_eng:,.3f} Wh",
+        mean_dcir_str,
         f"{mean_ce:.2f} %",
-        f"{v_min_all:.3f} V - {v_max_all:.3f} V",
+        f"{v_min_all:.3f}V - {v_max_all:.3f}V",
     ]
-    kpi_widths = [46.5, 46.5, 46.5, 46.5]
+    kpi_widths = [38, 34, 34, 32, 48]
 
     pdf.set_font("Helvetica", "B", 8.5)
     pdf.set_fill_color(30, 41, 59)
@@ -1007,13 +1152,13 @@ def generate_client_batch_qa_pdf(
         pdf.cell(w, 6.5, h, border=1, align="C", fill=True)
     pdf.ln()
 
-    pdf.set_font("Helvetica", "B", 9.5)
+    pdf.set_font("Helvetica", "B", 9)
     pdf.set_text_color(15, 23, 42)
     for v, w in zip(kpi_vals, kpi_widths):
         pdf.cell(w, 7.5, _pdf_safe(v), border=1, align="C")
     pdf.ln(11)
 
-    # Section 2: Cell / Pack Grading Table
+    # Section 2: Cell / Pack Grading Table (Capacity + DCIR)
     pdf.set_font("Helvetica", "B", 11)
     pdf.cell(
         0,
@@ -1022,38 +1167,41 @@ def generate_client_batch_qa_pdf(
         ln=True,
     )
 
-    headers = ["Cell / File ID", "Cap (mAh)", "Energy (Wh)", "CE (%)", "Cap Dev", "Auto-Grade"]
-    widths = [54, 24, 24, 20, 22, 42]
+    headers = ["Cell / File ID", "Cap (mAh)", "Cap Dev", "DCIR (mOhm)", "DCIR Dev", "CE (%)", "Auto-Grade"]
+    widths = [42, 22, 20, 24, 20, 18, 40]
 
-    pdf.set_font("Helvetica", "B", 8.5)
+    pdf.set_font("Helvetica", "B", 8)
     pdf.set_fill_color(30, 41, 59)
     pdf.set_text_color(255, 255, 255)
     for h, w in zip(headers, widths):
         pdf.cell(w, 7, h, border=1, align="C", fill=True)
     pdf.ln()
 
-    pdf.set_font("Helvetica", "", 8)
+    pdf.set_font("Helvetica", "", 7.8)
     for idx, row in batch_df.head(35).iterrows():
         fill = idx % 2 == 1
         pdf.set_fill_color(248, 250, 252)
-        cell_id_short = str(row["Cell / File ID"])[:28]
-        dev_str = f"{row['Capacity Deviation (%)']:+.2f}%"
+        cell_id_short = str(row["Cell / File ID"])[:22]
+        cap_dev_str = f"{row['Capacity Deviation (%)']:+.2f}%"
+        dcir_str = f"{row['DCIR (mΩ)']:.2f}" if pd.notna(row["DCIR (mΩ)"]) else "N/A"
+        dcir_dev_str = f"{row['DCIR Dev (%)']:+.2f}%" if pd.notna(row["DCIR Dev (%)"]) else "N/A"
         grade_str = str(row["Auto-Grade"])
 
         pdf.set_text_color(15, 23, 42)
         pdf.cell(widths[0], 6.5, _pdf_safe(cell_id_short), border=1, align="L", fill=fill)
-        pdf.cell(widths[1], 6.5, f"{row['Discharge Capacity (mAh)']:.2f}", border=1, align="C", fill=fill)
-        pdf.cell(widths[2], 6.5, f"{row['Discharge Energy (Wh)']:.3f}", border=1, align="C", fill=fill)
-        pdf.cell(widths[3], 6.5, f"{row['Coulombic Efficiency (%)']:.2f}%", border=1, align="C", fill=fill)
-        pdf.cell(widths[4], 6.5, _pdf_safe(dev_str), border=1, align="C", fill=fill)
+        pdf.cell(widths[1], 6.5, f"{row['Discharge Capacity (mAh)']:.1f}", border=1, align="C", fill=fill)
+        pdf.cell(widths[2], 6.5, _pdf_safe(cap_dev_str), border=1, align="C", fill=fill)
+        pdf.cell(widths[3], 6.5, _pdf_safe(dcir_str), border=1, align="C", fill=fill)
+        pdf.cell(widths[4], 6.5, _pdf_safe(dcir_dev_str), border=1, align="C", fill=fill)
+        pdf.cell(widths[5], 6.5, f"{row['Coulombic Efficiency (%)']:.1f}%", border=1, align="C", fill=fill)
 
         if grade_str.startswith("Grade A"):
             pdf.set_text_color(6, 95, 70)
         else:
             pdf.set_text_color(153, 27, 27)
-        pdf.set_font("Helvetica", "B", 8)
-        pdf.cell(widths[5], 6.5, _pdf_safe(grade_str), border=1, align="C", fill=fill)
-        pdf.set_font("Helvetica", "", 8)
+        pdf.set_font("Helvetica", "B", 7.8)
+        pdf.cell(widths[6], 6.5, _pdf_safe(grade_str), border=1, align="C", fill=fill)
+        pdf.set_font("Helvetica", "", 7.8)
         pdf.ln()
 
     pdf.ln(8)
@@ -1066,9 +1214,9 @@ def generate_client_batch_qa_pdf(
     else:
         pdf.set_fill_color(254, 226, 226)
         pdf.set_text_color(153, 27, 27)
-        stamp_text = "BATCH QA VERDICT: HOLD - OUTLIER CELL(S) FLAGGED FOR REVIEW"
+        stamp_text = "BATCH QA VERDICT: HOLD - OUTLIER / HIGH-DCIR CELL(S) FLAGGED FOR REVIEW"
 
-    pdf.set_font("Helvetica", "B", 10)
+    pdf.set_font("Helvetica", "B", 9.5)
     pdf.cell(186, 9.5, _pdf_safe(stamp_text), border=1, ln=True, align="C", fill=True)
     pdf.ln(12)
 
@@ -1135,11 +1283,18 @@ else:
 
 chemistry_label = st.sidebar.text_input("Chemistry / Voltage Window", value="LFP 3.2V (2.50V - 3.65V)")
 max_dev_pct = st.sidebar.slider("Max Capacity Deviation from Mean (%)", 0.5, 10.0, 2.5, 0.5)
+max_dcir_dev_pct = st.sidebar.slider("Max DCIR Spread Above Mean (%)", 1.0, 20.0, 5.0, 0.5)
+use_dcir_ceiling = st.sidebar.checkbox("Enforce Hard DCIR Ceiling (mΩ)", value=False)
+max_dcir_mohm = (
+    st.sidebar.number_input("Max Allowed DCIR (mΩ)", min_value=1.0, max_value=200.0, value=25.0, step=0.5)
+    if use_dcir_ceiling
+    else None
+)
 min_ce_pct = st.sidebar.slider("Min Coulombic Efficiency (%)", 90.0, 100.0, 98.0, 0.5)
 
 # --- MAIN DASHBOARD HEADER ---
 st.title("Universal Battery Ingestion & Batch QA Pipeline")
-st.caption("Automated Binary Parsing, Multi-Cell Batch Grading & Client-Ready QA Certificates")
+st.caption("Automated Binary Parsing, Multi-Cell Capacity + DCIR Batch Grading & Client-Ready QA Certificates")
 
 # --- CORE INGESTION & VISUALIZATION LOGIC ---
 if input_mode == "⚡ Instant Demo (Pre-loaded CALCE Run)":
@@ -1210,12 +1365,12 @@ if input_mode == "⚡ Instant Demo (Pre-loaded CALCE Run)":
 
 elif not uploaded_files:
     st.info(
-        "👋 **Welcome to the Iontrace MVP.** Drag & drop **one or multiple** raw cycler files (`.nda`, `.mpr`, `.csv`, `.xlsx`) on the left sidebar to run Multi-Cell Batch Grading and generate branded Client QA Certificates without Excel."
+        "👋 **Welcome to the Iontrace MVP.** Drag & drop **one or multiple** raw cycler files (`.nda`, `.mpr`, `.csv`, `.xlsx`) on the left sidebar to run Multi-Cell Batch Grading (Capacity + DCIR) and generate branded Client QA Certificates without Excel."
     )
 
     st.subheader("System Status")
     col1, col2, col3 = st.columns(3)
-    col1.metric("Pipeline Status", "Ready", "Multi-File Batch Engine Active")
+    col1.metric("Pipeline Status", "Ready", "Capacity + DCIR Grading Active")
     col2.metric("Supported Hardware", "4 Major Vendors", "Neware, BioLogic, Arbin, Maccor")
     col3.metric("Parsing Latency", "< 2.0s", "1,350x faster than Excel")
 
@@ -1228,8 +1383,8 @@ elif not uploaded_files:
             st.markdown("**1. Multi-File Batch Ingestion**")
             st.caption("Drop 10–50 `.nda` or `.mpr` files simultaneously with zero manual formatting.")
         with c2:
-            st.markdown("**2. Automated Cell Matching & Grading**")
-            st.caption("Ranks capacity spread against batch mean and flags Outlier / Hold cells before welding.")
+            st.markdown("**2. Capacity & DCIR Cell Matching**")
+            st.caption("Ranks capacity spread and internal resistance (DCIR) to flag Outlier & High-DCIR cells before welding.")
         with c3:
             st.markdown("**3. Branded Client QA Certificates (.pdf / .xlsx)**")
             st.caption("Generates buyer-ready quality assurance certificates in one click.")
@@ -1240,7 +1395,7 @@ else:
     parsed_items = []
     parse_errors = []
 
-    with st.spinner(f"⚡ Ingesting {len(uploaded_files)} hardware file(s)... Normalizing steps and computing QA KPIs..."):
+    with st.spinner(f"⚡ Ingesting {len(uploaded_files)} hardware file(s)... Normalizing steps, Capacity & DCIR KPIs..."):
         for f in uploaded_files:
             try:
                 df_parsed = parse_cycler_file(f.getvalue(), f.name)
@@ -1261,12 +1416,14 @@ else:
             f"Successfully ingested **{len(parsed_items)} file(s)** ({total_rows_all:,} total rows processed in {elapsed:.2f}s)"
         )
 
-        # Build Batch Cell-Grading Table across all uploaded files
+        # Build Batch Cell-Grading Table across all uploaded files (Capacity + DCIR)
         batch_df = build_batch_grading_table(
             parsed_items=parsed_items,
             selected_schema=cycler_type,
             max_dev_pct=max_dev_pct,
             min_ce_pct=min_ce_pct,
+            max_dcir_dev_pct=max_dcir_dev_pct,
+            max_dcir_mohm=max_dcir_mohm,
         )
 
         # --- SECTION 1: MULTI-FILE BATCH CELL-GRADING (WHEN 2+ FILES ARE DROPPED) ---
@@ -1277,23 +1434,28 @@ else:
             matched_count = int((batch_df["Auto-Grade"] == "Grade A - Matched").sum())
             outlier_count = len(batch_df) - matched_count
             mean_batch_cap = float(batch_df["Discharge Capacity (mAh)"].mean())
-            cap_spread = float(
-                batch_df["Discharge Capacity (mAh)"].max() - batch_df["Discharge Capacity (mAh)"].min()
+            valid_dcir_series = batch_df["DCIR (mΩ)"].dropna()
+            mean_batch_dcir = (
+                f"{float(valid_dcir_series.mean()):.2f} mΩ"
+                if not valid_dcir_series.empty
+                else "N/A"
             )
 
             bm1, bm2, bm3, bm4 = st.columns(4)
             bm1.metric("Batch Mean Capacity", f"{mean_batch_cap:,.2f} mAh")
-            bm2.metric("Batch Capacity Spread", f"{cap_spread:,.2f} mAh")
+            bm2.metric("Batch Mean DCIR", mean_batch_dcir)
             bm3.metric("Grade A - Matched", f"{matched_count} / {len(batch_df)}", "Approved for Pack")
-            bm4.metric("Outliers Flagged", f"{outlier_count}", "Hold / Review" if outlier_count > 0 else "Zero Outliers")
+            bm4.metric("Hold / Flagged Cells", f"{outlier_count}", "High DCIR / Outlier" if outlier_count > 0 else "Zero Outliers")
 
             display_batch_cols = [
                 "Cell / File ID",
                 "Discharge Capacity (mAh)",
+                "Capacity Deviation (%)",
+                "DCIR (mΩ)",
+                "DCIR Dev (%)",
                 "Discharge Energy (Wh)",
                 "Coulombic Efficiency (%)",
                 "Voltage Range (V)",
-                "Capacity Deviation (%)",
                 "Auto-Grade",
             ]
             st.dataframe(batch_df[display_batch_cols], use_container_width=True)
@@ -1321,7 +1483,7 @@ else:
                 annotation_text=f"Batch Mean ({mean_batch_cap:.1f} mAh)",
             )
             fig_batch.update_layout(
-                title="Batch Cell Capacity Matching & Outlier Detection (Green = Grade A, Red = Hold)",
+                title="Batch Cell Capacity & DCIR Qualification (Green = Grade A, Red = Outlier / High DCIR Hold)",
                 xaxis_title="Cell / File ID",
                 yaxis_title="Discharge Capacity (mAh)",
                 template="plotly_dark",
@@ -1342,6 +1504,8 @@ else:
                         chemistry_label=chemistry_label,
                         max_dev_pct=max_dev_pct,
                         min_ce_pct=min_ce_pct,
+                        max_dcir_dev_pct=max_dcir_dev_pct,
+                        max_dcir_mohm=max_dcir_mohm,
                     )
                     st.download_button(
                         label="📄 Download Client QA Certificate (.pdf)",
@@ -1360,6 +1524,8 @@ else:
                     chemistry_label=chemistry_label,
                     max_dev_pct=max_dev_pct,
                     min_ce_pct=min_ce_pct,
+                    max_dcir_dev_pct=max_dcir_dev_pct,
+                    max_dcir_mohm=max_dcir_mohm,
                 )
                 st.download_button(
                     label="📊 Download Batch Grading Workbook (.xlsx)",
@@ -1379,7 +1545,7 @@ else:
             active_item = parsed_items[selected_idx]
         else:
             st.info(
-                "💡 **Tip:** Drop 2 or more `.nda` / `.mpr` files together in the sidebar to run automatic **Multi-Cell Batch Grading** and outlier matching."
+                "💡 **Tip:** Drop 2 or more `.nda` / `.mpr` files together in the sidebar to run automatic **Multi-Cell Batch Grading** (Capacity + DCIR) and outlier matching."
             )
             active_item = parsed_items[0]
 
@@ -1394,12 +1560,13 @@ else:
 
         max_v = float(df[voltage_col].max()) if pd.api.types.is_numeric_dtype(df[voltage_col]) else 0.0
         max_cap = float(df[capacity_col].abs().max()) if pd.api.types.is_numeric_dtype(df[capacity_col]) else 0.0
-        total_rows = len(df)
+        active_dcir = compute_dcir_mohm(df)
+        dcir_metric_str = f"{active_dcir:.2f} mΩ" if pd.notna(active_dcir) else "N/A (No Step)"
 
         m1.metric("Max Voltage (V)", f"{max_v:.3f} V")
         m2.metric("Discharge Capacity", f"{max_cap:.2f} mAh")
-        m3.metric("Data Points Ingested", f"{total_rows:,}")
-        m4.metric("Data Schema Status", ".lattice Ready")
+        m3.metric("DCIR (Internal Res.)", dcir_metric_str)
+        m4.metric("Data Points Ingested", f"{len(df):,}", ".lattice Ready")
 
         # Single-Cell / Pack 1-Click QA Report Generator
         st.markdown(f"### 📋 Single-File QA Report & Client Certificate (`{active_name}`)")
@@ -1425,6 +1592,8 @@ else:
                     chemistry_label=chemistry_label,
                     max_dev_pct=max_dev_pct,
                     min_ce_pct=min_ce_pct,
+                    max_dcir_dev_pct=max_dcir_dev_pct,
+                    max_dcir_mohm=max_dcir_mohm,
                 )
                 st.download_button(
                     label="📄 Download Branded Client Certificate (.pdf)",
