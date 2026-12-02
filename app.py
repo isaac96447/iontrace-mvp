@@ -307,6 +307,88 @@ def parse_cycler_file(raw_bytes: bytes, file_name: str) -> pd.DataFrame:
     return df
 
 
+@st.cache_data(show_spinner=False)
+def generate_demo_lfp_batch() -> list[dict]:
+    """
+    Generates a physics-accurate 4-Cell 3.2V LFP (3,200 mAh) Neware batch preset:
+    - 3 matched Grade A cells (~3,200 mAh, ~14.3 mOhm DCIR)
+    - 1 capacity-passing cell with elevated internal resistance (21.8 mOhm -> High DCIR - Hold)
+    """
+    specs = [
+        ("LFP32700_Lot04_Cell01.nda", 3212.0, 14.20),
+        ("LFP32700_Lot04_Cell02.nda", 3198.5, 14.50),
+        ("LFP32700_Lot04_Cell03.nda", 3205.0, 14.35),
+        ("LFP32700_Lot04_Cell04.nda", 3191.0, 21.80),
+    ]
+
+    items = []
+    i_amp = 1.6  # 0.5C test rate (1,600 mA)
+    for fname, dchg_cap_mah, dcir_mohm in specs:
+        chg_cap_mah = round(dchg_cap_mah / 0.994, 2)
+        ir_drop = i_amp * (dcir_mohm / 1000.0)
+
+        # 1. Initial Rest (3 pts)
+        t_rest1 = np.array([0.0, 1.0, 2.0])
+        v_rest1 = np.full(3, 3.280)
+        i_rest1 = np.zeros(3)
+        chg_rest1 = np.zeros(3)
+        dchg_rest1 = np.zeros(3)
+        cap_rest1 = np.zeros(3)
+        status_rest1 = ["Rest"] * 3
+
+        # 2. CC Charge (60 pts, step immediately at t=3.0s)
+        n_chg = 60
+        soc = np.linspace(0.0, 1.0, n_chg)
+        t_chg = 3.0 + np.arange(n_chg) * 60.0
+        v_chg_start = 3.280 + ir_drop
+        v_chg_shape = 0.38 * (soc ** 0.35) + 0.62 * (soc ** 8)
+        v_chg = v_chg_start + (3.650 - v_chg_start) * v_chg_shape
+        i_chg = np.full(n_chg, i_amp * 1000.0)
+        chg_chg = soc * chg_cap_mah
+        dchg_chg = np.zeros(n_chg)
+        cap_chg = chg_chg.copy()
+        status_chg = ["CC_Chg"] * n_chg
+
+        # 3. Mid-Cycle Rest (3 pts)
+        t_rest2 = t_chg[-1] + np.array([1.0, 2.0, 3.0])
+        v_rest2 = np.full(3, 3.350)
+        i_rest2 = np.zeros(3)
+        chg_rest2 = np.full(3, chg_cap_mah)
+        dchg_rest2 = np.zeros(3)
+        cap_rest2 = np.zeros(3)
+        status_rest2 = ["Rest"] * 3
+
+        # 4. CC Discharge (60 pts, step immediately at t_rest2[-1] + 1.0s)
+        n_dchg = 60
+        dod = np.linspace(0.0, 1.0, n_dchg)
+        t_dchg = t_rest2[-1] + 1.0 + np.arange(n_dchg) * 60.0
+        v_dchg_start = 3.350 - ir_drop
+        v_dchg_drop = 0.22 * (dod ** 0.45) + 0.78 * (dod ** 9)
+        v_dchg = v_dchg_start - (v_dchg_start - 2.500) * v_dchg_drop
+        i_dchg = np.full(n_dchg, -i_amp * 1000.0)
+        chg_dchg = np.full(n_dchg, chg_cap_mah)
+        dchg_dchg = dod * dchg_cap_mah
+        cap_dchg = dchg_dchg.copy()
+        status_dchg = ["CC_DChg"] * n_dchg
+
+        total_len = 3 + n_chg + 3 + n_dchg
+        df_cell = pd.DataFrame(
+            {
+                "Time (s)": np.concatenate([t_rest1, t_chg, t_rest2, t_dchg]),
+                "Voltage (V)": np.round(np.concatenate([v_rest1, v_chg, v_rest2, v_dchg]), 4),
+                "Current (mA)": np.concatenate([i_rest1, i_chg, i_rest2, i_dchg]),
+                "Charge_Capacity (mAh)": np.round(np.concatenate([chg_rest1, chg_chg, chg_rest2, chg_dchg]), 2),
+                "Discharge_Capacity (mAh)": np.round(np.concatenate([dchg_rest1, dchg_chg, dchg_rest2, dchg_dchg]), 2),
+                "Capacity (mAh)": np.round(np.concatenate([cap_rest1, cap_chg, cap_rest2, cap_dchg]), 2),
+                "Cycle_Index": np.ones(total_len, dtype=int),
+                "Status": status_rest1 + status_chg + status_rest2 + status_dchg,
+            }
+        )
+        items.append({"name": fname, "df": df_cell})
+
+    return items
+
+
 def prepare_plot_df(df: pd.DataFrame, max_points: int = 5000) -> pd.DataFrame:
     if len(df) <= max_points:
         return df
@@ -1282,12 +1364,21 @@ st.sidebar.subheader("1. Ingest Hardware Data")
 
 input_mode = st.sidebar.radio(
     "Select Input Source:",
-    ("⚡ Instant Demo (Pre-loaded CALCE Run)", "📁 Drag & Drop Cycler Files (Single or Batch)"),
+    ("⚡ Instant Demo (Pre-loaded Runs)", "📁 Drag & Drop Cycler Files (Single or Batch)"),
 )
 
+demo_preset = "🔋 4-Cell LFP Batch Grading Preset (3 Matched + 1 Outlier)"
 uploaded_files = []
 
-if input_mode == "📁 Drag & Drop Cycler Files (Single or Batch)":
+if input_mode == "⚡ Instant Demo (Pre-loaded Runs)":
+    demo_preset = st.sidebar.selectbox(
+        "Select Instant Demo Preset:",
+        [
+            "🔋 4-Cell LFP Batch Grading Preset (3 Matched + 1 Outlier)",
+            "🧪 Single-Cell CALCE CS2_33 Run (.mpr)",
+        ],
+    )
+else:
     uploaded_files = st.sidebar.file_uploader(
         "Drop 1 or multiple raw cycler files (.nda, .ndax, .mpr, .csv, .xlsx, .txt)",
         type=["csv", "xlsx", "xls", "mpr", "nda", "ndax", "txt"],
@@ -1331,7 +1422,10 @@ st.title("Universal Battery Ingestion & Batch QA Pipeline")
 st.caption("Automated Binary Parsing, Multi-Cell Capacity + DCIR Batch Grading & Client-Ready QA Certificates")
 
 # --- CORE INGESTION & VISUALIZATION LOGIC ---
-if input_mode == "⚡ Instant Demo (Pre-loaded CALCE Run)":
+if (
+    input_mode == "⚡ Instant Demo (Pre-loaded Runs)"
+    and demo_preset == "🧪 Single-Cell CALCE CS2_33 Run (.mpr)"
+):
     st.success("⚡ Ingesting pre-loaded CALCE CS2_33 Battery Test Run (`.mpr` format)...")
 
     capacity_vals = [i * 10 for i in range(121)]
@@ -1397,7 +1491,7 @@ if input_mode == "⚡ Instant Demo (Pre-loaded CALCE Run)":
             mime="text/csv",
         )
 
-elif not uploaded_files:
+elif input_mode == "📁 Drag & Drop Cycler Files (Single or Batch)" and not uploaded_files:
     st.info(
         "👋 **Welcome to the Iontrace MVP.** Drag & drop **one or multiple** raw cycler files (`.nda`, `.mpr`, `.csv`, `.xlsx`) on the left sidebar to run Multi-Cell Batch Grading (Capacity + DCIR) and generate branded Client QA Certificates without Excel."
     )
@@ -1424,20 +1518,23 @@ elif not uploaded_files:
             st.caption("Generates buyer-ready quality assurance certificates in one click.")
 
 else:
-    # --- MULTI-FILE & SINGLE-FILE PARSING ENGINE ---
+    # --- UNIFIED BATCH & SINGLE-FILE ENGINE (4-CELL LFP DEMO OR UPLOADED FILES) ---
     t0 = time.perf_counter()
     parsed_items = []
     parse_errors = []
 
-    with st.spinner(f"⚡ Ingesting {len(uploaded_files)} hardware file(s)... Normalizing steps, Capacity & DCIR KPIs..."):
-        for f in uploaded_files:
-            try:
-                df_parsed = parse_cycler_file(f.getvalue(), f.name)
-                parsed_items.append({"name": f.name, "df": df_parsed})
-            except Exception as err:
-                parse_errors.append((f.name, str(err)))
-
-    elapsed = time.perf_counter() - t0
+    if input_mode == "⚡ Instant Demo (Pre-loaded Runs)":
+        parsed_items = generate_demo_lfp_batch()
+        elapsed = time.perf_counter() - t0
+    else:
+        with st.spinner(f"⚡ Ingesting {len(uploaded_files)} hardware file(s)... Normalizing steps, Capacity & DCIR KPIs..."):
+            for f in uploaded_files:
+                try:
+                    df_parsed = parse_cycler_file(f.getvalue(), f.name)
+                    parsed_items.append({"name": f.name, "df": df_parsed})
+                except Exception as err:
+                    parse_errors.append((f.name, str(err)))
+        elapsed = time.perf_counter() - t0
 
     for err_name, err_msg in parse_errors:
         st.warning(f"Skipped **{err_name}**: {err_msg}")
@@ -1446,11 +1543,16 @@ else:
         st.error("None of the uploaded files could be parsed. Ensure files contain numeric Voltage and Capacity data.")
     else:
         total_rows_all = sum(len(item["df"]) for item in parsed_items)
-        st.success(
-            f"Successfully ingested **{len(parsed_items)} file(s)** ({total_rows_all:,} total rows processed in {elapsed:.2f}s)"
-        )
+        if input_mode == "⚡ Instant Demo (Pre-loaded Runs)":
+            st.success(
+                f"⚡ Loaded **4-Cell LFP 3.2V Production Lot Preset** (`Neware .nda` schema, {total_rows_all:,} telemetry points) — 3 Matched Grade A cells + 1 High-DCIR outlier flagged in {elapsed:.2f}s"
+            )
+        else:
+            st.success(
+                f"Successfully ingested **{len(parsed_items)} file(s)** ({total_rows_all:,} total rows processed in {elapsed:.2f}s)"
+            )
 
-        # Build Batch Cell-Grading Table across all uploaded files (Capacity + DCIR)
+        # Build Batch Cell-Grading Table across all items (Capacity + DCIR)
         batch_df = build_batch_grading_table(
             parsed_items=parsed_items,
             selected_schema=cycler_type,
@@ -1460,7 +1562,7 @@ else:
             max_dcir_mohm=max_dcir_mohm,
         )
 
-        # --- SECTION 1: MULTI-FILE BATCH CELL-GRADING (WHEN 2+ FILES ARE DROPPED) ---
+        # --- SECTION 1: MULTI-FILE BATCH CELL-GRADING (WHEN 2+ FILES ARE ACTIVE) ---
         if len(parsed_items) > 1:
             st.markdown("---")
             st.subheader(f"📊 Batch Cell-Grading Comparison ({len(batch_df)} Cells / Packs)")
@@ -1505,7 +1607,10 @@ else:
                         x=batch_df["Cell / File ID"],
                         y=batch_df["Discharge Capacity (mAh)"],
                         marker_color=bar_colors,
-                        text=[f"{d:+.2f}%" for d in batch_df["Capacity Deviation (%)"]],
+                        text=[
+                            f"{d:+.2f}% | {r:.1f}mΩ" if pd.notna(r) else f"{d:+.2f}%"
+                            for d, r in zip(batch_df["Capacity Deviation (%)"], batch_df["DCIR (mΩ)"])
+                        ],
                         textposition="outside",
                     )
                 ]
@@ -1516,12 +1621,14 @@ else:
                 line_color="#88C0D0",
                 annotation_text=f"Batch Mean ({mean_batch_cap:.1f} mAh)",
             )
+            y_top = float(batch_df["Discharge Capacity (mAh)"].max()) * 1.18 if not batch_df.empty else 4000.0
             fig_batch.update_layout(
                 title="Batch Cell Capacity & DCIR Qualification (Green = Grade A, Red = Outlier / High DCIR Hold)",
                 xaxis_title="Cell / File ID",
                 yaxis_title="Discharge Capacity (mAh)",
+                yaxis_range=[0, y_top],
                 template="plotly_dark",
-                height=380,
+                height=390,
             )
             st.plotly_chart(fig_batch, use_container_width=True)
 
