@@ -72,6 +72,25 @@ def strip_timezones(df: pd.DataFrame) -> pd.DataFrame:
     return clean_df
 
 
+def normalize_ah_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Converts capacity columns expressed in Ah (e.g., Arbin Discharge_Capacity(Ah)) into mAh."""
+    out = df.copy()
+    for col in list(out.columns):
+        low = str(col).lower()
+        if ("cap" in low or "q " in low or "(q" in low) and ("(ah)" in low or "/ah" in low or "_ah" in low) and "mah" not in low:
+            numeric_vals = pd.to_numeric(out[col], errors="coerce")
+            if numeric_vals.notna().any():
+                new_col = (
+                    str(col)
+                    .replace("(Ah)", "(mAh)")
+                    .replace("(ah)", "(mAh)")
+                    .replace("/Ah", "/mAh")
+                    .replace("_Ah", "_mAh")
+                )
+                out[new_col] = numeric_vals * 1000.0
+    return out
+
+
 def extract_text_bytes(file_bytes: bytes) -> bytes:
     """Unwraps ZIP archives even when saved with a .txt extension."""
     if file_bytes.startswith(b"PK\x03\x04"):
@@ -274,9 +293,9 @@ def parse_cycler_file(raw_bytes: bytes, file_name: str) -> pd.DataFrame:
     elif ext == ".mpr":
         df = parse_biologic_mpr(raw_bytes)
     elif ext in (".xlsx", ".xls"):
-        df = strip_timezones(pd.read_excel(io.BytesIO(raw_bytes)))
+        df = normalize_ah_columns(strip_timezones(pd.read_excel(io.BytesIO(raw_bytes))))
     elif ext == ".csv" and not raw_bytes.startswith(b"PK\x03\x04"):
-        df = strip_timezones(pd.read_csv(io.BytesIO(raw_bytes)))
+        df = normalize_ah_columns(strip_timezones(pd.read_csv(io.BytesIO(raw_bytes))))
     elif ext == ".txt" or raw_bytes.startswith(b"PK\x03\x04"):
         df = parse_biologic_txt(raw_bytes)
     else:
@@ -284,6 +303,7 @@ def parse_cycler_file(raw_bytes: bytes, file_name: str) -> pd.DataFrame:
 
     if df is None or df.empty or len(df.columns) == 0:
         raise ValueError("Parsed file contains no tabular data rows.")
+    df.columns = [str(c).strip() for c in df.columns]
     return df
 
 
@@ -298,10 +318,10 @@ def detect_columns(df: pd.DataFrame):
     cols = list(df.columns)
     if not cols:
         raise ValueError("Uploaded file contains no columns.")
-    lower_map = {str(c).lower(): c for c in cols}
+    lower_map = {str(c).strip().lower(): c for c in cols}
 
     # 1. Voltage detection
-    voltage_priority = ["voltage (v)", "voltage_v", "ewe/v", "<ewe>/v", "ecell/v", "voltage"]
+    voltage_priority = ["voltage (v)", "voltage(v)", "voltage_v", "ewe/v", "<ewe>/v", "ecell/v", "voltage"]
     voltage_col = next((lower_map[k] for k in voltage_priority if k in lower_map), None)
     if voltage_col is None:
         voltage_col = next(
@@ -312,9 +332,12 @@ def detect_columns(df: pd.DataFrame):
     # 2. Capacity detection (explicitly skip binary 'ox/red' or time columns)
     capacity_priority = [
         "capacity (mah)",
+        "capacity(mah)",
         "capacity_mah",
         "discharge_capacity (mah)",
+        "discharge_capacity(mah)",
         "charge_capacity (mah)",
+        "charge_capacity(mah)",
         "q discharge/ma.h",
         "(q-qo)/ma.h",
         "capacity/ma.h",
@@ -332,11 +355,14 @@ def detect_columns(df: pd.DataFrame):
             cols[1] if len(cols) > 1 else cols[0],
         )
 
-    # 3. Cycle index detection
-    cycle_priority = ["cycle_index", "cycle number", "cycle_number", "cycle"]
+    # 3. Cycle index detection (strictly exclude time/step_time columns)
+    cycle_priority = ["cycle_index", "cycle index", "cycle number", "cycle_number", "cycle_id", "cycle_idx", "cyc#", "cycle"]
     cycle_col = next((lower_map[k] for k in cycle_priority if k in lower_map), None)
     if cycle_col is None:
-        cycle_col = next((c for c in cols if "cycl" in str(c).lower() or "step" in str(c).lower()), None)
+        cycle_col = next(
+            (c for c in cols if "cycl" in str(c).lower() and "time" not in str(c).lower()),
+            None,
+        )
 
     return voltage_col, capacity_col, cycle_col
 
@@ -350,7 +376,7 @@ def detect_hardware_schema(file_name: str, df: pd.DataFrame, selected_schema: st
         return "BioLogic (EC-Lab)"
     if ext in (".nda", ".ndax") or "discharge_capacity (mah)" in cols_lower or "discharge_capacity(mah)" in cols_lower:
         return "Neware (BTS)"
-    if ext == ".res" or "step_index" in cols_lower:
+    if ext == ".res" or "step_index" in cols_lower or "test_time(s)" in cols_lower:
         return "Arbin Instruments"
     if "cyc#" in cols_lower or "step#" in cols_lower:
         return "Maccor"
@@ -360,17 +386,17 @@ def detect_hardware_schema(file_name: str, df: pd.DataFrame, selected_schema: st
 def compute_dcir_mohm(
     df: pd.DataFrame,
     min_delta_i_amp: float = 0.05,
-    pulse_window_sec: float = 10.0,
+    max_step_dt_sec: float = 5.0,
 ) -> float:
     """
-    Calculates median cell DC Internal Resistance (DCIR in mOhm) from current-step transitions
+    Calculates median cell DC Internal Resistance (DCIR in mOhm) from immediate current-step transitions
     in normalized cycler time-series logs. Automatically handles mA vs. A current columns.
     """
     if df is None or len(df) < 3:
         return np.nan
 
     voltage_col, _, _ = detect_columns(df)
-    cols_lower = {str(c).lower(): c for c in df.columns}
+    cols_lower = {str(c).strip().lower(): c for c in df.columns}
 
     current_col = next(
         (
@@ -392,8 +418,8 @@ def compute_dcir_mohm(
         next((c for c in df.columns if "curr" in str(c).lower() or str(c).lower().startswith("i/")), None),
     )
     time_col = next(
-        (cols_lower[k] for k in ["time (s)", "time_s", "time/s", "time", "test_time(s)"] if k in cols_lower),
-        next((c for c in df.columns if "time" in str(c).lower()), None),
+        (cols_lower[k] for k in ["time (s)", "time_s", "time/s", "test_time(s)", "time"] if k in cols_lower),
+        next((c for c in df.columns if "time" in str(c).lower() and "date" not in str(c).lower()), None),
     )
 
     if voltage_col not in df.columns or current_col is None or current_col not in df.columns:
@@ -418,10 +444,8 @@ def compute_dcir_mohm(
     is_ma = ("ma" in curr_low) and ("(a)" not in curr_low) and ("_a" not in curr_low)
     i_amp = (i_raw / 1000.0) if is_ma else i_raw
 
-    if time_col and time_col in work.columns and work[time_col].notna().sum() >= 3:
-        t = work[time_col].ffill().bfill().to_numpy(dtype=float)
-    else:
-        t = np.arange(len(work), dtype=float)
+    has_time = time_col and time_col in work.columns and work[time_col].notna().sum() >= 3
+    t = work[time_col].ffill().bfill().to_numpy(dtype=float) if has_time else np.arange(len(work), dtype=float)
 
     di = np.diff(i_amp)
     step_indices = np.where(np.abs(di) >= min_delta_i_amp)[0]
@@ -434,12 +458,11 @@ def compute_dcir_mohm(
         if abs(i_amp[idx + 1]) <= abs(i_amp[idx]):
             continue
 
-        t0 = t[idx + 1]
-        within_window = np.where((t >= t0) & (t <= t0 + pulse_window_sec))[0]
-        end_idx = int(within_window[-1]) if len(within_window) > 0 else int(idx + 1)
+        if has_time and (t[idx + 1] - t[idx]) > max_step_dt_sec:
+            continue
 
-        delta_i = abs(i_amp[end_idx] - i_amp[idx])
-        delta_v = abs(v[end_idx] - v[idx])
+        delta_i = abs(i_amp[idx + 1] - i_amp[idx])
+        delta_v = abs(v[idx + 1] - v[idx])
 
         if delta_i >= min_delta_i_amp and delta_v > 0:
             r_mohm = (delta_v / delta_i) * 1000.0
@@ -456,15 +479,19 @@ def compute_dcir_mohm(
 def compute_qa_analytics(df: pd.DataFrame, file_name: str, selected_schema: str):
     """Computes Executive Summary metrics and Cycle-by-Cycle QA diagnostics."""
     voltage_col, capacity_col, cycle_col = detect_columns(df)
-    cols_lower = {str(c).lower(): c for c in df.columns}
+    cols_lower = {str(c).strip().lower(): c for c in df.columns}
 
     current_col = next(
-        (cols_lower[k] for k in ["current (ma)", "current_ma", "i/ma", "<i >/ma", "<i>/ma", "current(ma)", "current"] if k in cols_lower),
+        (
+            cols_lower[k]
+            for k in ["current (ma)", "current_ma", "i/ma", "<i >/ma", "<i>/ma", "current(ma)", "current (a)", "current(a)", "current"]
+            if k in cols_lower
+        ),
         next((c for c in df.columns if "curr" in str(c).lower() or str(c).lower().startswith("i/")), None),
     )
     time_col = next(
-        (cols_lower[k] for k in ["time (s)", "time_s", "time/s", "time", "test_time(s)"] if k in cols_lower),
-        next((c for c in df.columns if "time" in str(c).lower()), None),
+        (cols_lower[k] for k in ["time (s)", "time_s", "time/s", "test_time(s)", "time"] if k in cols_lower),
+        next((c for c in df.columns if "time" in str(c).lower() and "date" not in str(c).lower()), None),
     )
     chg_cap_col = next(
         (cols_lower[k] for k in ["charge_capacity (mah)", "charge_capacity_mah", "q charge/ma.h", "charge_capacity(mah)"] if k in cols_lower),
@@ -487,7 +514,10 @@ def compute_qa_analytics(df: pd.DataFrame, file_name: str, selected_schema: str)
     if current_col and current_col in df.columns:
         i_series = pd.to_numeric(df[current_col], errors="coerce")
         peak_i = float(i_series.abs().max()) if not i_series.dropna().empty else 0.0
-        peak_i_str = f"{peak_i:,.2f} mA"
+        curr_low = str(current_col).lower()
+        is_amp = ("(a)" in curr_low or "_a" in curr_low) and "ma" not in curr_low
+        peak_i_ma = peak_i * 1000.0 if is_amp else peak_i
+        peak_i_str = f"{peak_i_ma:,.2f} mA"
     else:
         peak_i_str = "N/A (No Current Column)"
 
@@ -588,6 +618,10 @@ def compute_qa_analytics(df: pd.DataFrame, file_name: str, selected_schema: str)
                     t_vals = t_series[dchg_mask].values
                     v_vals = gv[dchg_mask].values
                     i_vals = gi[dchg_mask].abs().values
+                    curr_low = str(current_col).lower()
+                    is_amp = ("(a)" in curr_low or "_a" in curr_low) and "ma" not in curr_low
+                    if is_amp:
+                        i_vals = i_vals * 1000.0
                     dt = np.diff(t_vals)
                     p_mid = 0.5 * (v_vals[:-1] * i_vals[:-1] + v_vals[1:] * i_vals[1:])
                     pos = dt > 0
@@ -1616,27 +1650,45 @@ else:
                     use_container_width=True,
                 )
 
-        # Interactive Plots (Filter Rest steps before downsampling to prevent horizontal flyback lines)
+        # Interactive Plots (Filter Rest steps & avoid high-cardinality trace fragmentation)
         st.markdown("### Automated Electrochemical Diagnostics")
-        vq_source = df.copy()
+        vq_source = df.dropna(subset=[voltage_col, capacity_col]).copy()
         if "Status" in vq_source.columns:
             vq_source = vq_source[~vq_source["Status"].astype(str).str.lower().str.contains("rest", na=False)]
         if vq_source.empty:
-            vq_source = df.copy()
+            vq_source = df.dropna(subset=[voltage_col, capacity_col]).copy()
+
+        # If dataset has > 25 cycles (e.g., long aging run), plot First, Median, and Last cycle for clean curves
+        if cycle_col and cycle_col in vq_source.columns:
+            unique_cycles = sorted(vq_source[cycle_col].dropna().unique())
+            if len(unique_cycles) > 25:
+                milestone_cycles = sorted({unique_cycles[0], unique_cycles[len(unique_cycles) // 2], unique_cycles[-1]})
+                vq_source = vq_source[vq_source[cycle_col].isin(milestone_cycles)].copy()
 
         plot_df = prepare_plot_df(vq_source, max_points=5000)
+
         step_group_col = next(
-            (c for c in ("Step_Index", "Step") if c in plot_df.columns),
-            cycle_col,
+            (
+                c
+                for c in plot_df.columns
+                if str(c).strip().lower() in ("step_index", "step", "step_number")
+                and plot_df[c].nunique(dropna=True) <= 200
+            ),
+            cycle_col if (cycle_col and plot_df[cycle_col].nunique(dropna=True) <= 200) else None,
         )
-        trace_color_col = "Status" if "Status" in plot_df.columns else cycle_col
+
+        trace_color_col = None
+        if "Status" in plot_df.columns and plot_df["Status"].nunique(dropna=True) <= 25:
+            trace_color_col = "Status"
+        elif cycle_col and cycle_col in plot_df.columns and plot_df[cycle_col].nunique(dropna=True) <= 25:
+            trace_color_col = cycle_col
 
         fig_v_cap = px.line(
             plot_df,
             x=capacity_col,
             y=voltage_col,
-            color=trace_color_col if trace_color_col else None,
-            line_group=step_group_col if step_group_col else None,
+            color=trace_color_col,
+            line_group=step_group_col,
             title=f"Voltage vs. Specific Capacity Profile ({active_name})",
             labels={capacity_col: "Capacity (mAh)", voltage_col: "Voltage (V)"},
             template="plotly_dark",
