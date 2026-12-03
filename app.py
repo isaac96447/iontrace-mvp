@@ -36,17 +36,20 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# --- HIGH-CONTRAST DARK MODE ENTERPRISE STYLING ---
+# --- CLEAN ENTERPRISE STYLING ---
 st.markdown(
     """
     <style>
-    .main { background-color: #0E1117; }
+    .block-container {
+        padding-top: 2rem !important;
+        padding-bottom: 2rem !important;
+    }
     .stMetric {
         background-color: #161B26;
         padding: 16px;
         border-radius: 10px;
         border: 1px solid #3B4252;
-        box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+        box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
     }
     [data-testid="stMetricLabel"],
     [data-testid="stMetricLabel"] p,
@@ -64,7 +67,6 @@ st.markdown(
     [data-testid="stMetricDelta"] div {
         color: #88C0D0 !important;
     }
-    h1, h2, h3 { color: #ECEFF4; }
     </style>
     """,
     unsafe_allow_html=True,
@@ -384,7 +386,7 @@ def generate_eol_bms_pdf(pack_serial: str, cell_batch_id: str, bms_variant: str,
 
 
 # ==============================================================================
-# SIDEBAR: FAMILIAR DRAG & DROP + QA GATES
+# SIDEBAR: DRAG & DROP + QA GATES
 # ==============================================================================
 st.sidebar.title("🔋 IONTRACE")
 st.sidebar.caption("Universal Battery Data & EOL Pipeline")
@@ -439,7 +441,7 @@ max_dcir_mohm = (
 min_ce_pct = st.sidebar.slider("Min Coulombic Efficiency (%)", 90.0, 100.0, 98.0, 0.5)
 
 # ==============================================================================
-# MAIN WORKSPACE: 2 CLEAN WORKFLOW TABS
+# MAIN WORKSPACE: 2 WORKFLOW TABS
 # ==============================================================================
 st.title("Universal Battery Ingestion & EOL QA Pipeline")
 st.caption("Drag-and-Drop Multi-Vendor Cycler Grading (Capacity + DCIR) & Live BMS End-of-Line Verification")
@@ -447,7 +449,7 @@ st.caption("Drag-and-Drop Multi-Vendor Cycler Grading (Capacity + DCIR) & Live B
 tab_cycler, tab_bms = st.tabs(["📊 Cycler & Batch Cell Grading", "🔌 Live BMS EOL Test (RS485 / CAN)"])
 
 # ==============================================================================
-# TAB 1: FAMILIAR DRAG-AND-DROP BATCH GRADING + SILENT GENEALOGY SYNC
+# TAB 1: DRAG-AND-DROP BATCH GRADING + SILENT GENEALOGY SYNC
 # ==============================================================================
 with tab_cycler:
     if input_mode == "📁 Drag & Drop Cycler Files (Single or Batch)" and not uploaded_files:
@@ -502,7 +504,6 @@ with tab_cycler:
                     grade_status=row["Auto-Grade"],
                 )
 
-            # Multi-Cell Batch Grading View
             if len(parsed_items) > 1:
                 st.subheader(f"📊 Batch Cell-Grading Comparison ({len(batch_df)} Cells — `{lot_tag}`)")
                 matched_count = int((batch_df["Auto-Grade"] == "Grade A - Matched").sum())
@@ -539,13 +540,12 @@ with tab_cycler:
                         )
                     ]
                 )
-                fig_batch.add_hline(y=mean_batch_cap, line_dash="dash", line_color="#88C0D0", annotation_text=f"Batch Mean ({mean_batch_cap:.1f} mAh)")
+                fig_batch.add_hline(y=mean_batch_cap, line_dash="dash", line_color="#3B82F6", annotation_text=f"Batch Mean ({mean_batch_cap:.1f} mAh)")
                 fig_batch.update_layout(
                     title="Batch Cell Capacity & DCIR Qualification (Green = Grade A, Red = Hold)",
                     xaxis_title="Cell / File ID",
                     yaxis_title="Discharge Capacity (mAh)",
                     yaxis_range=[0, float(batch_df["Discharge Capacity (mAh)"].max()) * 1.18],
-                    template="plotly_dark",
                     height=380,
                 )
                 st.plotly_chart(fig_batch, use_container_width=True)
@@ -581,11 +581,10 @@ with tab_cycler:
             else:
                 active_item = parsed_items[0]
 
-            # Individual Cell Voltage-Capacity Curve & Detailed Excel Report
             df = active_item["df"]
             active_name = active_item["name"]
             base_name = os.path.splitext(active_name)[0]
-            voltage_col, capacity_col, cycle_col = detect_columns(df)
+            voltage_col, capacity_col, _ = detect_columns(df)
 
             m1, m2, m3, m4 = st.columns(4)
             max_v = float(df[voltage_col].max()) if pd.api.types.is_numeric_dtype(df[voltage_col]) else 0.0
@@ -611,7 +610,6 @@ with tab_cycler:
                 color=trace_color_col,
                 title=f"Voltage vs. Capacity Profile ({active_name})",
                 labels={capacity_col: "Capacity (mAh)", voltage_col: "Voltage (V)"},
-                template="plotly_dark",
             )
             fig_v_cap.update_traces(line=dict(width=2.5))
             st.plotly_chart(fig_v_cap, use_container_width=True)
@@ -706,7 +704,6 @@ with tab_bms:
     st.bar_chart(cell_df.set_index("Cell"))
 
     st.markdown("### 📋 Pack QA Certificate & EU Digital Battery Passport")
-    eol_col1, eol_col2, eol_col3 = st.columns(3)
     trace_df = pd.DataFrame(
         [
             {
@@ -723,7 +720,26 @@ with tab_bms:
             }
         ]
     )
-    with eol_col1:
+
+    if hasattr(store, "export_battery_passport"):
+        passport_payload = store.export_battery_passport(pack_serial, manufacturer_name=client_header)
+    else:
+        passport_payload = {
+            "regulationReference": "Regulation (EU) 2023/1542",
+            "batteryPackSerial": pack_serial,
+            "manufacturer": client_header,
+            "upstreamCellLotId": cell_batch_id,
+            "bmsHardwareVariant": bms_variant,
+            "bmsFirmwareVersion": bms_fw_version,
+            "eolQualificationStatus": decoded["status"],
+            "verifiedPackVoltageV": decoded["pack_v"],
+            "maxCellVoltageSpreadMv": decoded["delta_mv"],
+            "modbusCrc16Checksum": decoded["crc_hex"],
+        }
+    passport_json = json.dumps(passport_payload, indent=2)
+
+    eol_cols = st.columns(3 if HAS_FPDF else 2)
+    with eol_cols[0]:
         st.download_button(
             label="📊 Download Traceability Log (.csv)",
             data=trace_df.to_csv(index=False).encode("utf-8"),
@@ -731,8 +747,8 @@ with tab_bms:
             mime="text/csv",
             use_container_width=True,
         )
-    with eol_col2:
-        if HAS_FPDF:
+    if HAS_FPDF:
+        with eol_cols[1]:
             st.download_button(
                 label="📄 Download EOL QA Certificate (.pdf)",
                 data=generate_eol_bms_pdf(pack_serial, cell_batch_id, bms_variant, bms_fw_version, decoded, raw_hex_str),
@@ -740,10 +756,9 @@ with tab_bms:
                 mime="application/pdf",
                 use_container_width=True,
             )
-    with eol_col3:
-        passport_json = json.dumps(store.export_battery_passport(pack_serial, manufacturer_name=client_header), indent=2)
+    with eol_cols[-1]:
         st.download_button(
-            label="🇪🇺 Download EU Battery Passport (.json)",
+            label="🌐 Download EU Battery Passport (.json)",
             data=passport_json.encode("utf-8"),
             file_name=f"EU_Battery_Passport_{pack_serial}.json",
             mime="application/json",
