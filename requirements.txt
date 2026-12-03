@@ -8,3 +8,4 @@ openpyxl
 xlrd
 xlsxwriter
 fpdf2
+pyserial
