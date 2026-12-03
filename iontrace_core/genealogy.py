@@ -423,7 +423,6 @@ class GenealogyStore:
             eol_fails = int((~lot_eol["eol_status"].str.startswith("PASS")).sum()) if eol_total > 0 else 0
             eol_fail_rate_pct = round((eol_fails / eol_total) * 100.0, 2) if eol_total > 0 else 0.0
 
-            # Root-cause attribution heuristic
             drivers = []
             if dcir_drift_pct is not None and dcir_drift_pct > 5.0:
                 drivers.append(f"Elevated DCIR (+{dcir_drift_pct:.1f}% vs baseline)")
@@ -481,7 +480,6 @@ class GenealogyStore:
         mapped_cells: pd.DataFrame = trace["mapped_cells"]
         lot_cells: pd.DataFrame = trace["lot_cells"]
 
-        # Prefer explicitly mapped cells; fall back to Grade A cells from the pack's upstream lot
         constituent_df = mapped_cells if not mapped_cells.empty else lot_cells
 
         if not constituent_df.empty:
