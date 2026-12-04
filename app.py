@@ -89,6 +89,9 @@ st.markdown(
         color: #93C5FD !important;
         font-weight: 500 !important;
     }
+    [data-testid="stMetricDelta"] svg {
+        display: none !important;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -97,7 +100,7 @@ st.markdown(
 store = GenealogyStore("iontrace_genealogy.db")
 
 
-# --- SAFE FORMATTING & EXPORT HELPERS ---
+# --- SAFE FORMATTING & CACHED PARSING / EXPORT HELPERS ---
 def _safe_filename(text: str, fallback: str = "export") -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(text or "").strip()).strip("_")
     return cleaned or fallback
@@ -142,6 +145,13 @@ def _finalize_pdf_bytes(pdf: "FPDF") -> bytes:
     except TypeError:
         out = pdf.output(dest="S")
     return bytes(out) if isinstance(out, (bytes, bytearray)) else out.encode("latin-1")
+
+
+@st.cache_data(show_spinner=False, max_entries=6)
+def cached_parse_cycler_file(raw_bytes: bytes, file_name: str) -> tuple[pd.DataFrame, str]:
+    df_parsed = parse_cycler_file(raw_bytes, file_name)
+    file_sha = store.compute_sha256(raw_bytes)
+    return df_parsed, file_sha
 
 
 @st.cache_data(show_spinner=False)
@@ -555,9 +565,8 @@ with tab_cycler:
             with st.spinner(f"⚡ Parsing {len(uploaded_files)} file(s) and computing Pulse DCIR, OCV Drift & Capacity KPIs..."):
                 for f in uploaded_files:
                     try:
-                        raw = f.getvalue()
-                        df_p = parse_cycler_file(raw, f.name)
-                        parsed_items.append({"name": f.name, "df": df_p, "sha": store.compute_sha256(raw)})
+                        df_p, sha = cached_parse_cycler_file(f.getvalue(), f.name)
+                        parsed_items.append({"name": f.name, "df": df_p, "sha": sha})
                     except Exception as err:
                         st.warning(f"Skipped **{f.name}**: {err}")
 
@@ -882,26 +891,52 @@ with tab_cycler:
                 else:
                     st.warning("No numeric Voltage / Capacity data points found in this file.")
 
-            single_excel_bytes = generate_qa_excel(df, active_name, cycler_type)
-            single_csv_bytes = df.to_csv(index=False).encode("utf-8")
-
-            c_exp1, c_exp2 = st.columns(2)
-            with c_exp1:
-                st.download_button(
-                    label=f"📊 Download Single-Cell Excel QA ({base_name}.xlsx)",
-                    data=single_excel_bytes,
-                    file_name=f"Iontrace_QA_Report_{base_name}.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            # On-demand export for large files (>50,000 rows) to prevent memory/CPU stalls
+            if len(df) <= 50_000:
+                single_excel_bytes = generate_qa_excel(df, active_name, cycler_type)
+                single_csv_bytes = df.to_csv(index=False).encode("utf-8")
+                c_exp1, c_exp2 = st.columns(2)
+                with c_exp1:
+                    st.download_button(
+                        label=f"📊 Download Single-Cell Excel QA ({base_name}.xlsx)",
+                        data=single_excel_bytes,
+                        file_name=f"Iontrace_QA_Report_{base_name}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True,
+                    )
+                with c_exp2:
+                    st.download_button(
+                        label=f"📥 Download Normalized CSV ({base_name}.csv)",
+                        data=single_csv_bytes,
+                        file_name=f"Iontrace_Normalized_{base_name}.csv",
+                        mime="text/csv",
+                        use_container_width=True,
+                    )
+            else:
+                if st.button(
+                    f"⚙️ Prepare Large-File Exports ({len(df):,} rows)",
                     use_container_width=True,
-                )
-            with c_exp2:
-                st.download_button(
-                    label=f"📥 Download Normalized CSV ({base_name}.csv)",
-                    data=single_csv_bytes,
-                    file_name=f"Iontrace_Normalized_{base_name}.csv",
-                    mime="text/csv",
-                    use_container_width=True,
-                )
+                ):
+                    with st.spinner("Building QA Excel workbook and normalized CSV..."):
+                        single_excel_bytes = generate_qa_excel(df, active_name, cycler_type)
+                        single_csv_bytes = df.to_csv(index=False).encode("utf-8")
+                    c_exp1, c_exp2 = st.columns(2)
+                    with c_exp1:
+                        st.download_button(
+                            label=f"📊 Download Single-Cell Excel QA ({base_name}.xlsx)",
+                            data=single_excel_bytes,
+                            file_name=f"Iontrace_QA_Report_{base_name}.xlsx",
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            use_container_width=True,
+                        )
+                    with c_exp2:
+                        st.download_button(
+                            label=f"📥 Download Normalized CSV ({base_name}.csv)",
+                            data=single_csv_bytes,
+                            file_name=f"Iontrace_Normalized_{base_name}.csv",
+                            mime="text/csv",
+                            use_container_width=True,
+                        )
 
 # ==============================================================================
 # TAB 2: LIVE BMS EOL TEST + PACK TRACEABILITY & EU BATTERY PASSPORT
