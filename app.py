@@ -18,6 +18,8 @@ from iontrace_core import (
     GenealogyStore,
     build_batch_grading_table,
     compute_dcir_mohm,
+    compute_dqdv_curve,
+    compute_pulse_metrics,
     compute_qa_analytics,
     decode_rs485_bms_packet,
     detect_columns,
@@ -174,19 +176,21 @@ def generate_batch_qa_excel(
 
         export_cols = [
             "Cell / File ID", "Hardware Schema", "Cycles", "Discharge Capacity (mAh)",
-            "Capacity Deviation (%)", "DCIR (mΩ)", "DCIR Dev (%)",
-            "Discharge Energy (Wh)", "Coulombic Efficiency (%)", "Voltage Range (V)", "Auto-Grade",
+            "Capacity Deviation (%)", "R1s Ohmic (mΩ)", "DCIR (mΩ)", "DCIR Dev (%)",
+            "OCV Drift (mV/hr)", "Discharge Energy (Wh)", "Coulombic Efficiency (%)",
+            "Voltage Range (V)", "Auto-Grade",
         ]
-        clean_batch = batch_df[export_cols].copy()
+        available_cols = [c for c in export_cols if c in batch_df.columns]
+        clean_batch = batch_df[available_cols].copy()
         clean_batch.to_excel(writer, sheet_name="Batch_Cell_Grading", index=False, startrow=3)
         ws = writer.sheets["Batch_Cell_Grading"]
         ceiling_note = f" (Max {max_dcir_mohm:.1f} mΩ)" if max_dcir_mohm is not None else ""
-        ws.merge_range(0, 0, 0, len(export_cols) - 1, f"{client_header.upper()} - BATCH CELL-GRADING & QA REPORT (VERIFIED BY IONTRACE)", title_fmt)
-        ws.merge_range(1, 0, 1, len(export_cols) - 1, f"Chemistry: {chemistry_label} | Gates: +/-{max_dev_pct:.1f}% Cap Dev, <=+{max_dcir_dev_pct:.1f}% DCIR Dev{ceiling_note}, >={min_ce_pct:.1f}% CE", subtitle_fmt)
-        for col_idx, col_name in enumerate(export_cols):
+        ws.merge_range(0, 0, 0, len(available_cols) - 1, f"{client_header.upper()} - BATCH CELL-GRADING & QA REPORT (VERIFIED BY IONTRACE)", title_fmt)
+        ws.merge_range(1, 0, 1, len(available_cols) - 1, f"Chemistry: {chemistry_label} | Gates: +/-{max_dev_pct:.1f}% Cap Dev, <=+{max_dcir_dev_pct:.1f}% DCIR Dev{ceiling_note}, >={min_ce_pct:.1f}% CE", subtitle_fmt)
+        for col_idx, col_name in enumerate(available_cols):
             ws.write(3, col_idx, col_name, header_fmt)
         for r_idx in range(len(clean_batch)):
-            for c_idx, col_name in enumerate(export_cols):
+            for c_idx, col_name in enumerate(available_cols):
                 val = clean_batch.iloc[r_idx, c_idx]
                 if pd.isna(val):
                     ws.write(r_idx + 4, c_idx, "N/A", cell_fmt)
@@ -194,7 +198,7 @@ def generate_batch_qa_excel(
                     ws.write(r_idx + 4, c_idx, val, pass_fmt if str(val).startswith("Grade A") else hold_fmt)
                 else:
                     ws.write(r_idx + 4, c_idx, val, cell_fmt)
-        ws.set_column(0, len(export_cols) - 1, 22)
+        ws.set_column(0, len(available_cols) - 1, 20)
     return output.getvalue()
 
 
@@ -270,8 +274,8 @@ def generate_client_batch_qa_pdf(
 
     pdf.set_font("Helvetica", "B", 11)
     pdf.cell(0, 7, _pdf_safe(f"2. Cell / Pack Batch Grading Breakdown ({passed_cells} of {total_cells} Matched)"), ln=True)
-    headers = ["Cell / File ID", "Cap (mAh)", "Cap Dev", "DCIR (mOhm)", "DCIR Dev", "CE (%)", "Auto-Grade"]
-    widths = [42, 22, 20, 24, 20, 18, 40]
+    headers = ["Cell / File ID", "Cap (mAh)", "Cap Dev", "DCIR (mOhm)", "OCV Drift", "CE (%)", "Auto-Grade"]
+    widths = [40, 22, 19, 24, 23, 18, 40]
 
     pdf.set_font("Helvetica", "B", 8)
     pdf.set_fill_color(30, 41, 59)
@@ -285,16 +289,18 @@ def generate_client_batch_qa_pdf(
         fill = idx % 2 == 1
         pdf.set_fill_color(248, 250, 252)
         pdf.set_text_color(15, 23, 42)
-        pdf.cell(widths[0], 6.5, _pdf_safe(str(row["Cell / File ID"])[:22]), border=1, align="L", fill=fill)
+        drift_val = row.get("OCV Drift (mV/hr)", np.nan)
+        drift_str = f"{drift_val:.1f}mV/h" if pd.notna(drift_val) else "N/A"
+        pdf.cell(widths[0], 6.5, _pdf_safe(str(row["Cell / File ID"])[:21]), border=1, align="L", fill=fill)
         pdf.cell(widths[1], 6.5, f"{row['Discharge Capacity (mAh)']:.1f}", border=1, align="C", fill=fill)
         pdf.cell(widths[2], 6.5, _pdf_safe(f"{row['Capacity Deviation (%)']:+.2f}%"), border=1, align="C", fill=fill)
         pdf.cell(widths[3], 6.5, _pdf_safe(f"{row['DCIR (mΩ)']:.2f}" if pd.notna(row["DCIR (mΩ)"]) else "N/A"), border=1, align="C", fill=fill)
-        pdf.cell(widths[4], 6.5, _pdf_safe(f"{row['DCIR Dev (%)']:+.2f}%" if pd.notna(row["DCIR Dev (%)"]) else "N/A"), border=1, align="C", fill=fill)
+        pdf.cell(widths[4], 6.5, _pdf_safe(drift_str), border=1, align="C", fill=fill)
         pdf.cell(widths[5], 6.5, f"{row['Coulombic Efficiency (%)']:.1f}%", border=1, align="C", fill=fill)
         grade_str = str(row["Auto-Grade"])
         pdf.set_text_color(6, 95, 70) if grade_str.startswith("Grade A") else pdf.set_text_color(153, 27, 27)
-        pdf.set_font("Helvetica", "B", 7.8)
-        pdf.cell(widths[6], 6.5, _pdf_safe(grade_str), border=1, align="C", fill=fill)
+        pdf.set_font("Helvetica", "B", 7.5)
+        pdf.cell(widths[6], 6.5, _pdf_safe(grade_str[:22]), border=1, align="C", fill=fill)
         pdf.set_font("Helvetica", "", 7.8)
         pdf.ln()
 
@@ -432,6 +438,7 @@ client_header = (
 chemistry_label = st.sidebar.text_input("Chemistry / Voltage Window", value="LFP 3.2V (2.50V - 3.65V)")
 max_dev_pct = st.sidebar.slider("Max Capacity Deviation from Mean (%)", 0.5, 10.0, 2.5, 0.5)
 max_dcir_dev_pct = st.sidebar.slider("Max DCIR Spread Above Mean (%)", 1.0, 20.0, 5.0, 0.5)
+max_ocv_drift_mv_hr = st.sidebar.slider("Max OCV Self-Discharge Drift (mV/hr)", 1.0, 30.0, 15.0, 0.5)
 use_dcir_ceiling = st.sidebar.checkbox("Enforce Hard DCIR Ceiling (mΩ)", value=False)
 max_dcir_mohm = (
     st.sidebar.number_input("Max Allowed DCIR (mΩ)", min_value=1.0, max_value=200.0, value=20.0, step=0.5)
@@ -444,7 +451,7 @@ min_ce_pct = st.sidebar.slider("Min Coulombic Efficiency (%)", 90.0, 100.0, 98.0
 # MAIN WORKSPACE: 2 WORKFLOW TABS
 # ==============================================================================
 st.title("Universal Battery Ingestion & EOL QA Pipeline")
-st.caption("Drag-and-Drop Multi-Vendor Cycler Grading (Capacity + DCIR) & Live BMS End-of-Line Verification")
+st.caption("Drag-and-Drop Multi-Vendor Cycler Grading (Pulse DCIR + OCV Drift + dQ/dV) & Live BMS End-of-Line Verification")
 
 tab_cycler, tab_bms = st.tabs(["📊 Cycler & Batch Cell Grading", "🔌 Live BMS EOL Test (RS485 / CAN)"])
 
@@ -454,12 +461,12 @@ tab_cycler, tab_bms = st.tabs(["📊 Cycler & Batch Cell Grading", "🔌 Live BM
 with tab_cycler:
     if input_mode == "📁 Drag & Drop Cycler Files (Single or Batch)" and not uploaded_files:
         st.info(
-            "👋 **Welcome to Iontrace.** Drag & drop **one or multiple** raw cycler files (`.nda`, `.mpr`, `.csv`, `.xlsx`) on the left sidebar—or switch to **Instant Demo**—to run Multi-Cell Batch Grading (Capacity + DCIR) and generate branded Client QA Certificates."
+            "👋 **Welcome to Iontrace.** Drag & drop **one or multiple** raw cycler files (`.nda`, `.mpr`, `.csv`, `.xlsx`) on the left sidebar—or switch to **Instant Demo**—to run Multi-Cell Batch Grading (Pulse $R_{1\\text{s}}/R_{10\\text{s}}$ DCIR + OCV Self-Discharge) and Smoothed $dQ/dV$ phase analysis."
         )
         col1, col2, col3 = st.columns(3)
-        col1.metric("Pipeline Status", "Ready", "Capacity + DCIR Grading Active")
+        col1.metric("Pipeline Status", "Ready", "Pulse DCIR + OCV Drift Active")
         col2.metric("Supported Hardware", "4 Major Vendors", "Neware, BioLogic, Arbin, Maccor")
-        col3.metric("Genealogy Sync", "Automatic", "Background Traceability Active")
+        col3.metric("Electrochemistry", "Smoothed dQ/dV", "Savitzky-Golay Phase Peaks")
     else:
         parsed_items = []
         if input_mode == "⚡ Instant Demo (4-Cell LFP Lot04 Preset)":
@@ -467,7 +474,7 @@ with tab_cycler:
                 sha = store.compute_sha256(item["name"].encode("utf-8"))
                 parsed_items.append({"name": item["name"], "df": item["df"], "sha": sha})
         else:
-            with st.spinner(f"⚡ Parsing {len(uploaded_files)} file(s) and computing Capacity & DCIR KPIs..."):
+            with st.spinner(f"⚡ Parsing {len(uploaded_files)} file(s) and computing Pulse DCIR, OCV Drift & Capacity KPIs..."):
                 for f in uploaded_files:
                     try:
                         raw = f.getvalue()
@@ -484,6 +491,7 @@ with tab_cycler:
                 min_ce_pct=min_ce_pct,
                 max_dcir_dev_pct=max_dcir_dev_pct,
                 max_dcir_mohm=max_dcir_mohm,
+                max_ocv_drift_mv_hr=max_ocv_drift_mv_hr,
             )
 
             # Silently persist every parsed cell into iontrace_genealogy.db in the background
@@ -514,16 +522,17 @@ with tab_cycler:
 
                 bm1, bm2, bm3, bm4 = st.columns(4)
                 bm1.metric("Batch Mean Capacity", f"{mean_batch_cap:,.2f} mAh")
-                bm2.metric("Batch Mean DCIR", mean_batch_dcir)
+                bm2.metric("Batch Mean DCIR (10s)", mean_batch_dcir)
                 bm3.metric("Grade A - Matched", f"{matched_count} / {len(batch_df)}", "Approved for Pack")
-                bm4.metric("Hold / Flagged Cells", f"{outlier_count}", "High DCIR / Outlier" if outlier_count > 0 else "Zero Outliers")
+                bm4.metric("Hold / Flagged Cells", f"{outlier_count}", "DCIR / Drift Outlier" if outlier_count > 0 else "Zero Outliers")
 
                 display_cols = [
                     "Cell / File ID", "Discharge Capacity (mAh)", "Capacity Deviation (%)",
-                    "DCIR (mΩ)", "DCIR Dev (%)", "Discharge Energy (Wh)",
-                    "Coulombic Efficiency (%)", "Voltage Range (V)", "Auto-Grade",
+                    "R1s Ohmic (mΩ)", "DCIR (mΩ)", "DCIR Dev (%)",
+                    "OCV Drift (mV/hr)", "Coulombic Efficiency (%)", "Auto-Grade",
                 ]
-                st.dataframe(batch_df[display_cols], use_container_width=True)
+                available_display = [c for c in display_cols if c in batch_df.columns]
+                st.dataframe(batch_df[available_display], use_container_width=True)
 
                 bar_colors = ["#00CC96" if g.startswith("Grade A") else "#EF4444" for g in batch_df["Auto-Grade"]]
                 fig_batch = go.Figure(
@@ -551,7 +560,7 @@ with tab_cycler:
                     annotation_font=dict(color="#1D4ED8", size=12),
                 )
                 fig_batch.update_layout(
-                    title="Batch Cell Capacity & DCIR Qualification (Green = Grade A, Red = Hold)",
+                    title="Batch Cell Capacity & Pulse DCIR Qualification (Green = Grade A, Red = Hold)",
                     xaxis_title="Cell / File ID",
                     yaxis_title="Discharge Capacity (mAh)",
                     yaxis_range=[0, float(batch_df["Discharge Capacity (mAh)"].max()) * 1.28],
@@ -593,7 +602,7 @@ with tab_cycler:
 
                 st.markdown("---")
                 selected_idx = st.selectbox(
-                    "🔬 Inspect Individual Cell Voltage-Capacity Curve:",
+                    "🔬 Inspect Individual Cell Electrochemical Curve:",
                     options=range(len(parsed_items)),
                     format_func=lambda idx: parsed_items[idx]["name"],
                 )
@@ -606,33 +615,71 @@ with tab_cycler:
             base_name = os.path.splitext(active_name)[0]
             voltage_col, capacity_col, _ = detect_columns(df)
 
+            pulse_kpi = compute_pulse_metrics(df)
             m1, m2, m3, m4 = st.columns(4)
-            max_v = float(df[voltage_col].max()) if pd.api.types.is_numeric_dtype(df[voltage_col]) else 0.0
             max_cap = float(df[capacity_col].abs().max()) if pd.api.types.is_numeric_dtype(df[capacity_col]) else 0.0
-            active_dcir = compute_dcir_mohm(df)
-            m1.metric("Max Voltage (V)", f"{max_v:.3f} V")
-            m2.metric("Discharge Capacity", f"{max_cap:.2f} mAh")
-            m3.metric("DCIR (Internal Res.)", f"{active_dcir:.2f} mΩ" if pd.notna(active_dcir) else "N/A")
-            m4.metric("Data Points Ingested", f"{len(df):,}")
+            r1s_val = pulse_kpi["dcir_1s_mohm"]
+            r10s_val = pulse_kpi["dcir_10s_mohm"]
+            drift_val = pulse_kpi["ocv_drift_mv_hr"]
 
-            vq_source = df.dropna(subset=[voltage_col, capacity_col]).copy()
-            if "Status" in vq_source.columns:
-                vq_source = vq_source[~vq_source["Status"].astype(str).str.lower().str.contains("rest", na=False)]
-            if vq_source.empty:
+            m1.metric("Discharge Capacity", f"{max_cap:.2f} mAh", f"{len(df):,} telemetry pts")
+            m2.metric("R1s Ohmic DCIR", f"{r1s_val:.2f} mΩ" if pd.notna(r1s_val) else "N/A", "Pure Electronic/Ionic")
+            m3.metric("R10s Polarization DCIR", f"{r10s_val:.2f} mΩ" if pd.notna(r10s_val) else "N/A", "10s Pulse Total")
+            m4.metric("OCV Self-Discharge", f"{drift_val:.2f} mV/hr" if pd.notna(drift_val) else "0.00 mV/hr", "Resting OCV Drift")
+
+            # Toggle between Voltage vs. Capacity and Savitzky-Golay Smoothed dQ/dV Phase Curve
+            ctrl_col1, ctrl_col2 = st.columns([2, 1])
+            with ctrl_col1:
+                curve_view = st.radio(
+                    "Electrochemical Plot Mode:",
+                    ("📈 Voltage vs. Capacity (V-Q)", "🧬 Smoothed Differential Capacity (dQ/dV vs. V)"),
+                    horizontal=True,
+                )
+            with ctrl_col2:
+                sg_window = (
+                    st.slider("Savitzky-Golay Smoothing Window", min_value=7, max_value=51, value=21, step=2)
+                    if "dQ/dV" in curve_view
+                    else 21
+                )
+
+            if "dQ/dV" in curve_view:
+                dqdv_df = compute_dqdv_curve(df, window_length=sg_window, polyorder=3)
+                if not dqdv_df.empty:
+                    fig_dqdv = px.line(
+                        dqdv_df,
+                        x="Voltage (V)",
+                        y="dQ/dV (mAh/V)",
+                        color="Phase Branch",
+                        title=f"Savitzky-Golay Smoothed Differential Capacity (dQ/dV) — {active_name}",
+                        color_discrete_map={
+                            "Charge (+dQ/dV)": "#10B981",
+                            "Discharge (-dQ/dV)": "#3B82F6",
+                        },
+                    )
+                    fig_dqdv.add_hline(y=0, line_dash="dot", line_color="#94A3B8")
+                    fig_dqdv.update_traces(line=dict(width=2.5))
+                    st.plotly_chart(fig_dqdv, use_container_width=True)
+                else:
+                    st.warning("Insufficient voltage-capacity resolution in this file to compute a dQ/dV curve.")
+            else:
                 vq_source = df.dropna(subset=[voltage_col, capacity_col]).copy()
-            plot_df = prepare_plot_df(vq_source, max_points=5000)
+                if "Status" in vq_source.columns:
+                    vq_source = vq_source[~vq_source["Status"].astype(str).str.lower().str.contains("rest", na=False)]
+                if vq_source.empty:
+                    vq_source = df.dropna(subset=[voltage_col, capacity_col]).copy()
+                plot_df = prepare_plot_df(vq_source, max_points=5000)
 
-            trace_color_col = "Status" if ("Status" in plot_df.columns and plot_df["Status"].nunique() <= 25) else None
-            fig_v_cap = px.line(
-                plot_df,
-                x=capacity_col,
-                y=voltage_col,
-                color=trace_color_col,
-                title=f"Voltage vs. Capacity Profile ({active_name})",
-                labels={capacity_col: "Capacity (mAh)", voltage_col: "Voltage (V)"},
-            )
-            fig_v_cap.update_traces(line=dict(width=2.5))
-            st.plotly_chart(fig_v_cap, use_container_width=True)
+                trace_color_col = "Status" if ("Status" in plot_df.columns and plot_df["Status"].nunique() <= 25) else None
+                fig_v_cap = px.line(
+                    plot_df,
+                    x=capacity_col,
+                    y=voltage_col,
+                    color=trace_color_col,
+                    title=f"Voltage vs. Capacity Profile ({active_name})",
+                    labels={capacity_col: "Capacity (mAh)", voltage_col: "Voltage (V)"},
+                )
+                fig_v_cap.update_traces(line=dict(width=2.5))
+                st.plotly_chart(fig_v_cap, use_container_width=True)
 
             single_excel_bytes = generate_qa_excel(df, active_name, cycler_type)
             single_csv_bytes = df.to_csv(index=False).encode("utf-8")
