@@ -1,11 +1,11 @@
 streamlit
 pandas
 numpy
+scipy
 plotly
-NewareNDA
-galvani
 openpyxl
-xlrd
 xlsxwriter
 fpdf2
+NewareNDA
+galvani
 pyserial
