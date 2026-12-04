@@ -537,27 +537,47 @@ with tab_cycler:
                                 for d, r in zip(batch_df["Capacity Deviation (%)"], batch_df["DCIR (mΩ)"])
                             ],
                             textposition="outside",
+                            cliponaxis=False,
                         )
                     ]
                 )
-                fig_batch.add_hline(y=mean_batch_cap, line_dash="dash", line_color="#3B82F6", annotation_text=f"Batch Mean ({mean_batch_cap:.1f} mAh)")
+                fig_batch.add_hline(
+                    y=mean_batch_cap,
+                    line_dash="dash",
+                    line_color="#3B82F6",
+                    annotation_text=f"Batch Mean ({mean_batch_cap:.1f} mAh)",
+                    annotation_position="top left",
+                    annotation_yshift=18,
+                    annotation_font=dict(color="#1D4ED8", size=12),
+                )
                 fig_batch.update_layout(
                     title="Batch Cell Capacity & DCIR Qualification (Green = Grade A, Red = Hold)",
                     xaxis_title="Cell / File ID",
                     yaxis_title="Discharge Capacity (mAh)",
-                    yaxis_range=[0, float(batch_df["Discharge Capacity (mAh)"].max()) * 1.18],
-                    height=380,
+                    yaxis_range=[0, float(batch_df["Discharge Capacity (mAh)"].max()) * 1.28],
+                    height=400,
                 )
                 st.plotly_chart(fig_batch, use_container_width=True)
 
                 st.markdown(f"### 📋 1-Click Client QA Certificate — {client_header}")
-                b_col1, b_col2 = st.columns(2)
                 client_slug = client_header.split()[0].capitalize()
+                batch_excel_bytes = generate_batch_qa_excel(
+                    batch_df, client_header, chemistry_label, max_dev_pct, min_ce_pct, max_dcir_dev_pct, max_dcir_mohm
+                )
+                batch_pdf_bytes = (
+                    generate_client_batch_qa_pdf(
+                        batch_df, client_header, chemistry_label, max_dev_pct, min_ce_pct, max_dcir_dev_pct, max_dcir_mohm
+                    )
+                    if HAS_FPDF
+                    else None
+                )
+
+                b_col1, b_col2 = st.columns(2)
                 with b_col1:
-                    if HAS_FPDF:
+                    if batch_pdf_bytes is not None:
                         st.download_button(
                             label="📄 Download Client QA Certificate (.pdf)",
-                            data=generate_client_batch_qa_pdf(batch_df, client_header, chemistry_label, max_dev_pct, min_ce_pct, max_dcir_dev_pct, max_dcir_mohm),
+                            data=batch_pdf_bytes,
                             file_name=f"{client_slug}_Batch_QA_Certificate.pdf",
                             mime="application/pdf",
                             use_container_width=True,
@@ -565,7 +585,7 @@ with tab_cycler:
                 with b_col2:
                     st.download_button(
                         label="📊 Download Batch Grading Workbook (.xlsx)",
-                        data=generate_batch_qa_excel(batch_df, client_header, chemistry_label, max_dev_pct, min_ce_pct, max_dcir_dev_pct, max_dcir_mohm),
+                        data=batch_excel_bytes,
                         file_name=f"{client_slug}_Batch_Grading_Report.xlsx",
                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                         use_container_width=True,
@@ -614,11 +634,14 @@ with tab_cycler:
             fig_v_cap.update_traces(line=dict(width=2.5))
             st.plotly_chart(fig_v_cap, use_container_width=True)
 
+            single_excel_bytes = generate_qa_excel(df, active_name, cycler_type)
+            single_csv_bytes = df.to_csv(index=False).encode("utf-8")
+
             c_exp1, c_exp2 = st.columns(2)
             with c_exp1:
                 st.download_button(
                     label=f"📊 Download Single-Cell Excel QA ({base_name}.xlsx)",
-                    data=generate_qa_excel(df, active_name, cycler_type),
+                    data=single_excel_bytes,
                     file_name=f"Iontrace_QA_Report_{base_name}.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     use_container_width=True,
@@ -626,7 +649,7 @@ with tab_cycler:
             with c_exp2:
                 st.download_button(
                     label=f"📥 Download Normalized CSV ({base_name}.csv)",
-                    data=df.to_csv(index=False).encode("utf-8"),
+                    data=single_csv_bytes,
                     file_name=f"Iontrace_Normalized_{base_name}.csv",
                     mime="text/csv",
                     use_container_width=True,
@@ -736,22 +759,29 @@ with tab_bms:
             "maxCellVoltageSpreadMv": decoded["delta_mv"],
             "modbusCrc16Checksum": decoded["crc_hex"],
         }
-    passport_json = json.dumps(passport_payload, indent=2)
 
-    eol_cols = st.columns(3 if HAS_FPDF else 2)
+    trace_csv_bytes = trace_df.to_csv(index=False).encode("utf-8")
+    passport_json_bytes = json.dumps(passport_payload, indent=2).encode("utf-8")
+    eol_pdf_bytes = (
+        generate_eol_bms_pdf(pack_serial, cell_batch_id, bms_variant, bms_fw_version, decoded, raw_hex_str)
+        if HAS_FPDF
+        else None
+    )
+
+    eol_cols = st.columns(3 if eol_pdf_bytes is not None else 2)
     with eol_cols[0]:
         st.download_button(
             label="📊 Download Traceability Log (.csv)",
-            data=trace_df.to_csv(index=False).encode("utf-8"),
+            data=trace_csv_bytes,
             file_name=f"EOL_Traceability_{pack_serial}.csv",
             mime="text/csv",
             use_container_width=True,
         )
-    if HAS_FPDF:
+    if eol_pdf_bytes is not None:
         with eol_cols[1]:
             st.download_button(
                 label="📄 Download EOL QA Certificate (.pdf)",
-                data=generate_eol_bms_pdf(pack_serial, cell_batch_id, bms_variant, bms_fw_version, decoded, raw_hex_str),
+                data=eol_pdf_bytes,
                 file_name=f"EOL_QA_{pack_serial}.pdf",
                 mime="application/pdf",
                 use_container_width=True,
@@ -759,7 +789,7 @@ with tab_bms:
     with eol_cols[-1]:
         st.download_button(
             label="🌐 Download EU Battery Passport (.json)",
-            data=passport_json.encode("utf-8"),
+            data=passport_json_bytes,
             file_name=f"EU_Battery_Passport_{pack_serial}.json",
             mime="application/json",
             use_container_width=True,
