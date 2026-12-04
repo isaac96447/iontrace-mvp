@@ -9,7 +9,6 @@ from typing import Union
 import numpy as np
 import pandas as pd
 
-# Keywords used to identify genuine electrochemical telemetry headers
 _HEADER_KEYWORDS = (
     "volt",
     "ewe",
@@ -31,7 +30,6 @@ _HEADER_KEYWORDS = (
     "re(z)",
 )
 
-# Sheet name fragments that typically hold metadata/summaries rather than time-series rows
 _SUMMARY_SHEET_TOKENS = (
     "info",
     "global",
@@ -46,7 +44,6 @@ _SUMMARY_SHEET_TOKENS = (
     "config",
 )
 
-# Sheet name fragments that typically hold raw cycler time-series data
 _DETAIL_SHEET_TOKENS = (
     "record",
     "detail",
@@ -58,7 +55,6 @@ _DETAIL_SHEET_TOKENS = (
     "profile",
 )
 
-# Regex patterns for >24h cycler duration strings
 _RE_DAYS_COLON = re.compile(r"^:?(\d+):(\d{1,2}):(\d{1,2}):(\d{1,2}(?:\.\d+)?)$")
 _RE_DAYS_DASH = re.compile(r"^(\d+)[-\s]+(\d{1,2}):(\d{1,2}):(\d{1,2}(?:\.\d+)?)$")
 _RE_DAYS_WORD = re.compile(
@@ -97,19 +93,20 @@ def _score_header_cells(cells: list) -> int:
     hits = 0
     has_electrical = False
     for text in cleaned:
-        # Skip purely numeric rows (actual data rows, not column headers)
         if re.fullmatch(r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?", text):
             continue
         if any(k in text for k in _HEADER_KEYWORDS) or text in ("v", "i", "q", "t"):
             hits += 1
-            if any(k in text for k in ("volt", "ewe", "ecell", "curr", "cap", "mah", "ma.h", "freq", "re(z)")) or text in ("v", "i", "q"):
+            if (
+                any(k in text for k in ("volt", "ewe", "ecell", "curr", "cap", "mah", "ma.h", "freq", "re(z)"))
+                or text in ("v", "i", "q")
+            ):
                 has_electrical = True
 
     return hits if (hits >= 2 and has_electrical) else 0
 
 
 def _find_header_row_in_frame(preview_df: pd.DataFrame) -> tuple[int, int]:
-    """Returns (best_row_idx, score) within a headerless preview DataFrame."""
     best_idx = 0
     best_score = 0
     for idx in range(len(preview_df)):
@@ -148,18 +145,11 @@ def _time_unit_multiplier(col_name: str) -> float:
 
 
 def parse_duration_value(val, unit_mult: float = 1.0) -> tuple[float, bool]:
-    """
-    Parses a single time/duration value into seconds.
-    Returns (seconds_float, is_wall_clock_timestamp).
-    Handles >24h strings (D:HH:MM:SS, D-HH:MM:SS, HHH:MM:SS), timedelta,
-    datetime.time, and openpyxl's 1900-epoch overflow for Excel durations >= 24h.
-    """
     if val is None or (isinstance(val, float) and np.isnan(val)):
         return np.nan, False
     if pd.isna(val):
         return np.nan, False
 
-    # Native Python / Pandas duration & time types
     if isinstance(val, (datetime.timedelta, pd.Timedelta)):
         return float(val.total_seconds()), False
     if isinstance(val, datetime.time) and not isinstance(val, datetime.datetime):
@@ -169,12 +159,8 @@ def parse_duration_value(val, unit_mult: float = 1.0) -> tuple[float, bool]:
         dt = val.to_pydatetime() if isinstance(val, pd.Timestamp) else val
         if dt.tzinfo is not None:
             dt = dt.replace(tzinfo=None)
-        # Excel stores >24h durations as serial floats that openpyxl decodes into 1899/1900 dates
         if dt.year in (1899, 1900):
-            if dt < datetime.datetime(1900, 3, 1):
-                epoch = datetime.datetime(1899, 12, 31)
-            else:
-                epoch = datetime.datetime(1899, 12, 30)
+            epoch = datetime.datetime(1899, 12, 31) if dt < datetime.datetime(1900, 3, 1) else datetime.datetime(1899, 12, 30)
             return float((dt - epoch).total_seconds()), False
         return float(dt.timestamp()), True
 
@@ -186,7 +172,6 @@ def parse_duration_value(val, unit_mult: float = 1.0) -> tuple[float, bool]:
     if not text:
         return np.nan, False
 
-    # Fast numeric check
     try:
         fval = float(text.replace(",", ".")) if ("," in text and "." not in text and text.count(",") == 1) else float(text)
         if np.isfinite(fval):
@@ -194,7 +179,6 @@ def parse_duration_value(val, unit_mult: float = 1.0) -> tuple[float, bool]:
     except ValueError:
         pass
 
-    # Explicit >24h duration formats
     m = _RE_DAYS_COLON.match(text) or _RE_DAYS_DASH.match(text) or _RE_DAYS_WORD.match(text)
     if m:
         days, hrs, mins, secs = int(m.group(1)), int(m.group(2)), int(m.group(3)), float(m.group(4))
@@ -210,7 +194,6 @@ def parse_duration_value(val, unit_mult: float = 1.0) -> tuple[float, bool]:
         mins, secs = int(m.group(1)), float(m.group(2))
         return mins * 60.0 + secs, False
 
-    # Fallback to pandas datetime / timedelta
     try:
         ts = pd.to_datetime(text, errors="coerce")
         if pd.notna(ts):
@@ -235,12 +218,11 @@ def parse_duration_value(val, unit_mult: float = 1.0) -> tuple[float, bool]:
 
 
 def parse_time_series_to_seconds(series: pd.Series, col_name: str = "") -> np.ndarray:
-    """Vectorized parser converting mixed numeric, >24h duration, or datetime columns to seconds."""
+    """Fast vectorized parser converting numeric, >24h duration, or datetime columns to seconds."""
     unit_mult = _time_unit_multiplier(col_name)
 
     if pd.api.types.is_numeric_dtype(series):
-        arr = pd.to_numeric(series, errors="coerce").to_numpy(dtype=float) * unit_mult
-        return arr
+        return pd.to_numeric(series, errors="coerce").to_numpy(dtype=float) * unit_mult
 
     if pd.api.types.is_timedelta64_dtype(series):
         return series.dt.total_seconds().to_numpy(dtype=float)
@@ -251,14 +233,54 @@ def parse_time_series_to_seconds(series: pd.Series, col_name: str = "") -> np.nd
         if valid.empty:
             return np.full(len(series), np.nan, dtype=float)
         if valid.dt.year.isin([1899, 1900]).all():
-            out = np.full(len(series), np.nan, dtype=float)
-            for idx, v in enumerate(clean_dt):
-                if pd.notna(v):
-                    out[idx], _ = parse_duration_value(v, unit_mult)
-            return out
+            epoch = pd.Timestamp("1899-12-30")
+            secs = (clean_dt - epoch).dt.total_seconds().to_numpy(dtype=float)
+            early = clean_dt < pd.Timestamp("1900-03-01")
+            secs[early.to_numpy()] -= 86400.0
+            return secs
         return (clean_dt - valid.iloc[0]).dt.total_seconds().to_numpy(dtype=float)
 
-    # Mixed object / string column (handles >24h strings + mixed Excel datetime.time / 1900 dates)
+    # Fast path 1: string-encoded numbers (common in CSVs)
+    num_try = pd.to_numeric(series, errors="coerce")
+    non_null_cnt = int(series.notna().sum())
+    if non_null_cnt > 0 and int(num_try.notna().sum()) >= int(non_null_cnt * 0.9):
+        return num_try.to_numpy(dtype=float) * unit_mult
+
+    # Check sample to pick a vectorized parser for large string series
+    sample = series.dropna().head(50)
+    if not sample.empty and all(isinstance(v, str) for v in sample):
+        str_s = series.astype(str).str.strip()
+        sample_s = sample.astype(str).str.strip()
+
+        # Fast path 2: D:HH:MM:SS or D-HH:MM:SS or HHH:MM:SS
+        if sample_s.str.match(r"^:?\d+[:\-\s]+\d{1,2}:\d{1,2}:\d{1,2}").mean() > 0.7:
+            ext = str_s.str.extract(r"^:?(\d+)[:\-\s]+(\d{1,2}):(\d{1,2}):(\d{1,2}(?:\.\d+)?)$")
+            if ext.notna().all(axis=1).mean() > 0.7:
+                return (
+                    pd.to_numeric(ext[0], errors="coerce").to_numpy(dtype=float) * 86400.0
+                    + pd.to_numeric(ext[1], errors="coerce").to_numpy(dtype=float) * 3600.0
+                    + pd.to_numeric(ext[2], errors="coerce").to_numpy(dtype=float) * 60.0
+                    + pd.to_numeric(ext[3], errors="coerce").to_numpy(dtype=float)
+                )
+
+        if sample_s.str.match(r"^\d+:\d{1,2}:\d{1,2}").mean() > 0.7:
+            ext = str_s.str.extract(r"^(\d+):(\d{1,2}):(\d{1,2}(?:\.\d+)?)$")
+            if ext.notna().all(axis=1).mean() > 0.7:
+                return (
+                    pd.to_numeric(ext[0], errors="coerce").to_numpy(dtype=float) * 3600.0
+                    + pd.to_numeric(ext[1], errors="coerce").to_numpy(dtype=float) * 60.0
+                    + pd.to_numeric(ext[2], errors="coerce").to_numpy(dtype=float)
+                )
+
+        # Fast path 3: vectorized wall-clock timestamps
+        dt_try = pd.to_datetime(str_s, errors="coerce")
+        if int(dt_try.notna().sum()) >= int(non_null_cnt * 0.85):
+            clean_dt = dt_try.dt.tz_localize(None) if isinstance(dt_try.dtype, pd.DatetimeTZDtype) else dt_try
+            valid = clean_dt.dropna()
+            if not valid.empty:
+                return (clean_dt - valid.iloc[0]).dt.total_seconds().to_numpy(dtype=float)
+
+    # Fallback: mixed object column (e.g., openpyxl datetime.time + 1900 dates)
     n = len(series)
     secs = np.full(n, np.nan, dtype=float)
     wall_flags = np.zeros(n, dtype=bool)
@@ -267,66 +289,52 @@ def parse_time_series_to_seconds(series: pd.Series, col_name: str = "") -> np.nd
         secs[idx] = s_val
         wall_flags[idx] = is_wall
 
-    # If parsed as absolute wall-clock timestamps, zero-reference to the first valid timestamp
     if np.any(wall_flags):
         valid_wall = secs[wall_flags & np.isfinite(secs)]
         if valid_wall.size > 0:
-            t0 = valid_wall[0]
-            secs[wall_flags] = secs[wall_flags] - t0
+            secs[wall_flags] = secs[wall_flags] - valid_wall[0]
 
     return secs
 
 
 def stitch_monotonic_time(t_sec: np.ndarray) -> np.ndarray:
     """
-    Reconstructs a monotonically non-decreasing test timeline when a cycler resets
-    time to 0 at step boundaries or rolls back after a pause/power cycle.
-    Leaves already monotonic series unchanged.
+    Vectorized reconstruction of a monotonically non-decreasing timeline when a cycler
+    resets time to 0 at step boundaries or rolls back after a pause.
     """
     arr = np.asarray(t_sec, dtype=float)
     if arr.size < 2:
         return arr.copy()
 
-    finite_mask = np.isfinite(arr)
-    if not np.any(finite_mask):
+    finite_idx = np.flatnonzero(np.isfinite(arr))
+    if finite_idx.size < 2:
         return arr.copy()
 
-    finite_vals = arr[finite_mask]
-    diffs = np.diff(finite_vals)
-    # Fast path: already monotonically non-decreasing
-    if np.all(diffs >= -1e-9):
+    vals = arr[finite_idx]
+    diffs = np.diff(vals)
+    neg_pos = np.flatnonzero(diffs < -1e-9)
+    if neg_pos.size == 0:
         return arr.copy()
 
     pos_diffs = diffs[diffs > 1e-6]
     median_dt = float(np.median(pos_diffs)) if pos_diffs.size > 0 else 1.0
     reset_window = max(30.0, median_dt * 5.0)
 
+    deltas = np.zeros(vals.size, dtype=float)
+    for p in neg_pos:
+        prev_raw = vals[p]
+        cur = vals[p + 1]
+        if cur <= reset_window:
+            deltas[p + 1] = prev_raw
+        else:
+            deltas[p + 1] = (prev_raw - cur) + median_dt
+
     out = arr.copy()
-    offset = 0.0
-    prev_raw = None
-
-    for idx in range(len(arr)):
-        cur = arr[idx]
-        if not np.isfinite(cur):
-            continue
-        if prev_raw is not None and cur < prev_raw - 1e-9:
-            if cur <= reset_window:
-                # Step-time reset back to ~0: preserve exact elapsed time from step start
-                offset += prev_raw
-            else:
-                # Mid-run clock rollback or stitched file boundary: advance smoothly by median_dt
-                offset += (prev_raw - cur) + median_dt
-        out[idx] = cur + offset
-        prev_raw = cur
-
+    out[finite_idx] = vals + np.cumsum(deltas)
     return out
 
 
 def _select_best_time_column(df: pd.DataFrame) -> str | None:
-    """
-    Prefers cumulative/total/test time over step time when both exist;
-    falls back to step time or timestamp columns (which will be stitched).
-    """
     cols = list(df.columns)
     time_candidates = [
         c
@@ -334,7 +342,6 @@ def _select_best_time_column(df: pd.DataFrame) -> str | None:
         if ("time" in c.lower() or "date" in c.lower() or c.lower() in ("t", "t/s", "time/s"))
         and "step" not in c.lower()
     ]
-    # Prioritize Test_Time / Total Time / Absolute Time / time/s
     for pref in ("test_time", "test time", "total time", "total_time", "time/s", "time(s)", "time (s)"):
         for c in time_candidates:
             if pref in c.lower():
@@ -342,7 +349,6 @@ def _select_best_time_column(df: pd.DataFrame) -> str | None:
     if time_candidates:
         return time_candidates[0]
 
-    # Fallback: Step_Time or bare 'time'
     for c in cols:
         if "time" in c.lower() or c.lower() == "t":
             return c
@@ -359,29 +365,27 @@ def _clean_telemetry_df(df: pd.DataFrame) -> pd.DataFrame:
     if out.empty:
         return out
 
-    # Drop repeated header rows that cyclers sometimes insert mid-file or across sheet splits
     first_col = out.columns[0]
-    repeated_hdr = out[first_col].astype(str).str.strip().str.lower() == first_col.strip().lower()
-    if repeated_hdr.any():
-        out = out[~repeated_hdr].copy()
+    if out[first_col].dtype == object:
+        repeated_hdr = out[first_col].astype(str).str.strip().str.lower() == first_col.strip().lower()
+        if repeated_hdr.any():
+            out = out[~repeated_hdr].copy()
 
-    # Coerce obvious numeric electrochemical columns
     numeric_tokens = ("volt", "ewe", "ecell", "curr", "cap", "mah", "ma.h", "energy", "power", "temp", "freq", "z'", "re(z)", "cycle", "step")
     for col in out.columns:
         col_l = col.lower()
         if any(tok in col_l for tok in numeric_tokens) and "status" not in col_l and "state" not in col_l and "time" not in col_l and "date" not in col_l:
             if out[col].dtype == object:
-                cleaned_str = out[col].astype(str).str.strip()
-                # Convert European decimal commas only when dots are absent
-                coerced = pd.to_numeric(cleaned_str, errors="coerce")
-                if coerced.notna().sum() < len(out) * 0.5 and cleaned_str.str.contains(",").any():
-                    coerced_eu = pd.to_numeric(cleaned_str.str.replace(",", ".", regex=False), errors="coerce")
-                    if coerced_eu.notna().sum() > coerced.notna().sum():
-                        coerced = coerced_eu
+                coerced = pd.to_numeric(out[col], errors="coerce")
+                if coerced.notna().sum() < len(out) * 0.5:
+                    sample_str = out[col].dropna().head(50).astype(str)
+                    if sample_str.str.contains(",").any():
+                        coerced_eu = pd.to_numeric(out[col].astype(str).str.replace(",", ".", regex=False), errors="coerce")
+                        if coerced_eu.notna().sum() > coerced.notna().sum():
+                            coerced = coerced_eu
                 if coerced.notna().sum() >= max(1, int(len(out) * 0.4)):
                     out[col] = coerced
 
-    # Suppress isolated single-sample ADC voltage glitches without affecting valid pack logs
     v_col = next(
         (c for c in out.columns if "volt" in c.lower() or c.lower() in ("v", "ewe/v", "ecell/v", "ewe")),
         None,
@@ -391,7 +395,6 @@ def _clean_telemetry_df(df: pd.DataFrame) -> pd.DataFrame:
         finite_v = v_vals[np.isfinite(v_vals)]
         if finite_v.size >= 10:
             q01, med_v, q99 = np.percentile(finite_v, [1, 50, 99])
-            # Only flag extreme ADC artifacts far outside the 1st-99th percentile envelope
             if 0.0 <= q01 and q99 <= 6.5:
                 bad_v = np.isfinite(v_vals) & ((v_vals > 50.0) | (v_vals < -10.0))
             else:
@@ -400,13 +403,12 @@ def _clean_telemetry_df(df: pd.DataFrame) -> pd.DataFrame:
             if bad_v.any() and bad_v.sum() < max(5, int(len(out) * 0.02)):
                 out.loc[bad_v, v_col] = np.nan
 
-    # Parse >24h / mixed time column and stitch step-time resets into canonical Test_Time (s)
     t_col = _select_best_time_column(out)
     if t_col is not None:
         t_raw_sec = parse_time_series_to_seconds(out[t_col], t_col)
-        if np.isfinite(t_raw_sec).sum() >= max(2, int(len(out) * 0.3)):
+        finite_t = t_raw_sec[np.isfinite(t_raw_sec)]
+        if finite_t.size >= max(2, int(len(out) * 0.3)):
             t_monotonic = stitch_monotonic_time(t_raw_sec)
-            # Zero-shift if timeline starts at a non-zero offset from an earlier split
             first_valid = t_monotonic[np.isfinite(t_monotonic)][0]
             if first_valid < 0:
                 t_monotonic = t_monotonic - first_valid
@@ -415,8 +417,7 @@ def _clean_telemetry_df(df: pd.DataFrame) -> pd.DataFrame:
             else:
                 out.insert(0, "Test_Time (s)", np.round(t_monotonic, 4))
 
-    out = strip_timezones(out).reset_index(drop=True)
-    return out
+    return strip_timezones(out).reset_index(drop=True)
 
 
 def _parse_excel_bytes(raw_bytes: bytes, ext: str) -> pd.DataFrame:
@@ -461,22 +462,17 @@ def _parse_excel_bytes(raw_bytes: bytes, ext: str) -> pd.DataFrame:
         )
 
     if not candidates:
-        # Last-resort fallback: read the first non-empty sheet as-is
         for sheet_name in xl.sheet_names:
             df_fb = pd.read_excel(xl, sheet_name=sheet_name)
             if not df_fb.empty:
                 return _clean_telemetry_df(df_fb)
         raise ValueError("Excel workbook contains no readable telemetry sheets.")
 
-    # Prefer detail / non-summary sheets whenever available
     non_summary = [c for c in candidates if not c["is_summary"]]
     pool = non_summary if non_summary else candidates
-
-    # Rank candidate sheets: detail-named first, then richer preview row count & header keyword score
     pool.sort(key=lambda c: (c["is_detail"], c["preview_rows"] >= 10, c["score"], c["preview_rows"]), reverse=True)
     primary = pool[0]
 
-    # Stitch continuation sheets sharing the exact same schema (e.g., record, record_1, Channel_1-1, Channel_1-2)
     matching_sheets = [c for c in pool if c["cols_sig"] == primary["cols_sig"]]
     matching_sheets.sort(key=lambda c: c["sheet_idx"])
 
@@ -493,13 +489,35 @@ def _parse_excel_bytes(raw_bytes: bytes, ext: str) -> pd.DataFrame:
     return _clean_telemetry_df(combined)
 
 
-def _decode_text_bytes(raw_bytes: bytes) -> tuple[str, str]:
+def _decode_header_preview(raw_bytes: bytes, max_bytes: int = 65_536) -> tuple[list[str], str]:
+    """Decodes only the first 64 KB to locate the header without loading 100MB+ text into RAM."""
+    chunk = raw_bytes[:max_bytes]
+    # Trim up to 3 trailing bytes in case a multi-byte UTF-8 char was split at max_bytes
+    chosen_enc = "latin-1"
+    preview_text = None
     for enc in ("utf-8-sig", "utf-8", "gb18030", "cp1252", "latin-1"):
         try:
-            return raw_bytes.decode(enc), enc
+            preview_text = chunk.decode(enc)
+            chosen_enc = enc
+            break
         except UnicodeDecodeError:
+            if len(raw_bytes) > max_bytes:
+                try:
+                    preview_text = chunk[:-4].decode(enc)
+                    chosen_enc = enc
+                    break
+                except UnicodeDecodeError:
+                    continue
             continue
-    return raw_bytes.decode("latin-1", errors="replace"), "latin-1"
+
+    if preview_text is None:
+        preview_text = chunk.decode("latin-1", errors="replace")
+        chosen_enc = "latin-1"
+
+    lines = preview_text.splitlines()
+    if len(raw_bytes) > max_bytes and len(lines) > 1:
+        lines = lines[:-1]
+    return lines, chosen_enc
 
 
 def _detect_delimiter(line: str) -> str:
@@ -509,12 +527,10 @@ def _detect_delimiter(line: str) -> str:
 
 
 def _parse_delimited_bytes(raw_bytes: bytes) -> pd.DataFrame:
-    text, encoding = _decode_text_bytes(raw_bytes)
-    lines = text.splitlines()
+    lines, encoding = _decode_header_preview(raw_bytes)
     if not lines:
         raise ValueError("File is empty.")
 
-    # 1. Dedicated check for BioLogic EC-Lab ASCII exports ("Nb header lines : N")
     header_idx = None
     for idx, line in enumerate(lines[:25]):
         m = re.search(r"nb\s+header\s+lines\s*:\s*(\d+)", line, re.IGNORECASE)
@@ -524,7 +540,6 @@ def _parse_delimited_bytes(raw_bytes: bytes) -> pd.DataFrame:
                 header_idx = nb_hdr - 1
             break
 
-    # 2. General preamble scan across the first 60 non-empty lines
     if header_idx is None:
         best_score = 0
         best_idx = 0
@@ -546,7 +561,7 @@ def _parse_delimited_bytes(raw_bytes: bytes) -> pd.DataFrame:
         skiprows=header_idx,
         encoding=encoding,
         on_bad_lines="skip",
-        low_memory=False,
+        low_memory=True,
     )
     return _clean_telemetry_df(df)
 
@@ -600,13 +615,6 @@ def parse_cycler_file(
     file_input: Union[bytes, bytearray, str, Path, io.IOBase],
     file_name: str | None = None,
 ) -> pd.DataFrame:
-    """
-    Universal cycler file parser supporting:
-    - Binary Neware (.nda, .ndax) & BioLogic (.mpr)
-    - Multi-sheet Excel workbooks (.xlsx, .xls) with automatic detail-sheet detection & stitching
-    - Delimited text exports (.csv, .txt, .tsv) with preamble skipping, >24h durations,
-      and monotonic step-time reset stitching.
-    """
     if isinstance(file_input, (str, Path)):
         path = Path(file_input)
         raw_bytes = path.read_bytes()
