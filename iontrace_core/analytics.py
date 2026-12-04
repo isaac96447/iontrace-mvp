@@ -15,17 +15,20 @@ def detect_columns(df: pd.DataFrame):
         cols[0],
     )
 
-    # Prefer a unified capacity column before falling back to charge/discharge-specific columns
+    def _not_time(name_l: str) -> bool:
+        return "time" not in name_l and "date" not in name_l and not name_l.startswith("dq")
+
+    # Prefer a unified capacity column before split charge/discharge columns
     q_col = next(
         (
             c
             for c in cols
-            if ("cap" in c.lower() or c.lower() in ("q", "q/ma.h", "q/mah", "(q-qo)/ma.h"))
+            if _not_time(c.lower())
+            and ("cap" in c.lower() or c.lower() in ("q", "q/ma.h", "q/mah", "(q-qo)/ma.h", "capacity(ah)", "capacity (ah)"))
             and "chg" not in c.lower()
             and "charge" not in c.lower()
             and "dchg" not in c.lower()
             and "disch" not in c.lower()
-            and not c.lower().startswith("dq")
         ),
         None,
     )
@@ -34,8 +37,9 @@ def detect_columns(df: pd.DataFrame):
             (
                 c
                 for c in cols
-                if ("dchg" in c.lower() or "disch" in c.lower())
-                and ("cap" in c.lower() or "q" in c.lower() or "mah" in c.lower() or "ma.h" in c.lower())
+                if _not_time(c.lower())
+                and ("dchg" in c.lower() or "disch" in c.lower())
+                and ("cap" in c.lower() or "q" in c.lower() or "mah" in c.lower() or "ma.h" in c.lower() or "ah" in c.lower())
             ),
             None,
         )
@@ -44,10 +48,10 @@ def detect_columns(df: pd.DataFrame):
             (
                 c
                 for c in cols
-                if ("cap" in c.lower() or "mah" in c.lower() or "ma.h" in c.lower() or c.lower() == "q")
-                and not c.lower().startswith("dq")
+                if _not_time(c.lower())
+                and ("cap" in c.lower() or "mah" in c.lower() or "ma.h" in c.lower() or "(ah)" in c.lower() or "/ah" in c.lower() or c.lower() == "q")
             ),
-            cols[min(1, len(cols) - 1)],
+            None,
         )
 
     cyc_col = next((c for c in cols if "cyc" in c.lower()), None)
@@ -56,7 +60,7 @@ def detect_columns(df: pd.DataFrame):
 
 def _find_time_and_current_cols(df: pd.DataFrame):
     cols = list(df.columns)
-    t_col = next(
+    t_col = "Test_Time (s)" if "Test_Time (s)" in cols else next(
         (c for c in cols if "time" in c.lower() or c.lower() in ("t", "test_time(s)", "time/s")),
         None,
     )
@@ -79,7 +83,9 @@ def _find_split_capacity_cols(df: pd.DataFrame):
         (
             c
             for c in cols
-            if ("chg" in c.lower() or "charge" in c.lower())
+            if "time" not in c.lower()
+            and "date" not in c.lower()
+            and ("chg" in c.lower() or "charge" in c.lower())
             and "dchg" not in c.lower()
             and "disch" not in c.lower()
             and ("cap" in c.lower() or "q" in c.lower() or "mah" in c.lower() or "ma.h" in c.lower() or "ah" in c.lower())
@@ -90,7 +96,9 @@ def _find_split_capacity_cols(df: pd.DataFrame):
         (
             c
             for c in cols
-            if ("dchg" in c.lower() or "disch" in c.lower())
+            if "time" not in c.lower()
+            and "date" not in c.lower()
+            and ("dchg" in c.lower() or "disch" in c.lower())
             and ("cap" in c.lower() or "q" in c.lower() or "mah" in c.lower() or "ma.h" in c.lower() or "ah" in c.lower())
         ),
         None,
@@ -160,6 +168,7 @@ def _classify_step_branch(df: pd.DataFrame) -> np.ndarray:
 
 
 def _coulomb_count_mah(df: pd.DataFrame, branches: np.ndarray) -> tuple[pd.Series, pd.Series, pd.Series]:
+    """Vectorized Coulomb counting (integral of |I| dt / 3.6) reset per Charge/Discharge run."""
     t_col, i_col = _find_time_and_current_cols(df)
     n = len(df)
     zeros = pd.Series(np.zeros(n, dtype=float), index=df.index)
@@ -171,42 +180,28 @@ def _coulomb_count_mah(df: pd.DataFrame, branches: np.ndarray) -> tuple[pd.Serie
     t_sec = np.where(np.isfinite(t_sec), t_sec, 0.0)
     i_amps = np.where(np.isfinite(i_amps), i_amps, 0.0)
 
+    is_new_run = np.empty(n, dtype=bool)
+    is_new_run[0] = True
+    is_new_run[1:] = branches[1:] != branches[:-1]
+    run_id = np.cumsum(is_new_run)
+
     dt = np.diff(t_sec, prepend=t_sec[0])
-    dt = np.clip(dt, 0.0, 3600.0)
-    dq_mah = (np.abs(i_amps) * dt) / 3.6
+    dt = np.where(is_new_run, 0.0, np.clip(dt, 0.0, 3600.0))
+    active_mask = (branches == "Charge") | (branches == "Discharge")
+    dq_mah = np.where(active_mask, (np.abs(i_amps) * dt) / 3.6, 0.0)
 
-    combined = np.zeros(n, dtype=float)
-    chg_arr = np.zeros(n, dtype=float)
-    dchg_arr = np.zeros(n, dtype=float)
-
-    acc = 0.0
-    prev_br = None
-    for idx in range(n):
-        br = branches[idx]
-        if br != prev_br:
-            acc = 0.0
-            prev_br = br
-        if br in ("Charge", "Discharge"):
-            acc += dq_mah[idx]
-            combined[idx] = acc
-            if br == "Charge":
-                chg_arr[idx] = acc
-            else:
-                dchg_arr[idx] = acc
-
-    return (
-        pd.Series(combined, index=df.index),
-        pd.Series(chg_arr, index=df.index),
-        pd.Series(dchg_arr, index=df.index),
-    )
+    combined = pd.Series(dq_mah, index=df.index).groupby(run_id).cumsum()
+    comb_arr = combined.to_numpy()
+    chg_s = pd.Series(np.where(branches == "Charge", comb_arr, 0.0), index=df.index)
+    dchg_s = pd.Series(np.where(branches == "Discharge", comb_arr, 0.0), index=df.index)
+    return combined, chg_s, dchg_s
 
 
 def resolve_capacity_series(df: pd.DataFrame) -> dict:
     """
     Returns unified, charge-only, and discharge-only capacity series (in mAh).
     Handles separate Neware/BioLogic Charge & Discharge columns and falls back
-    to Coulomb counting (integral of |I| dt / 3.6) for chronopotentiometry (.mpr)
-    or files without an explicit capacity column.
+    to vectorized Coulomb counting when no capacity column is present.
     """
     branches = _classify_step_branch(df)
     chg_col, dchg_col = _find_split_capacity_cols(df)
@@ -236,7 +231,7 @@ def resolve_capacity_series(df: pd.DataFrame) -> dict:
             }
 
     _, q_col, _ = detect_columns(df)
-    if q_col in df.columns:
+    if q_col is not None and q_col in df.columns:
         q_s = _scale_capacity_to_mah(df[q_col], q_col).fillna(0.0)
         if float(q_s.max()) > 1e-6:
             chg_s = pd.Series(np.where(branches == "Charge", q_s.to_numpy(), 0.0), index=df.index)
@@ -292,12 +287,17 @@ def compute_qa_analytics(df: pd.DataFrame, file_name: str, selected_schema: str)
 
     cycle_rows = []
     if cyc_col and cyc_col in df.columns:
-        work = df.copy()
-        work["_chg_q"] = cap_info["charge_mah"]
-        work["_dchg_q"] = cap_info["discharge_mah"]
-        work["_comb_q"] = cap_info["combined_mah"]
-        for cyc_id, grp in work.groupby(cyc_col):
-            gv = pd.to_numeric(grp[v_col], errors="coerce").dropna()
+        work = pd.DataFrame(
+            {
+                "Cycle": df[cyc_col],
+                "V": pd.to_numeric(df[v_col], errors="coerce"),
+                "_chg_q": cap_info["charge_mah"],
+                "_dchg_q": cap_info["discharge_mah"],
+                "_comb_q": cap_info["combined_mah"],
+            }
+        )
+        for cyc_id, grp in work.groupby("Cycle", sort=False):
+            gv = grp["V"].dropna()
             c_cap = round(float(grp["_chg_q"].max()), 2)
             d_cap = round(float(grp["_dchg_q"].max()), 2)
             if d_cap <= 0 and c_cap <= 0:
@@ -341,10 +341,8 @@ def compute_qa_analytics(df: pd.DataFrame, file_name: str, selected_schema: str)
 
 def compute_pulse_metrics(df: pd.DataFrame) -> dict:
     """
-    Extracts time-resolved Pulse DCIR (R_1s Ohmic, R_10s Polarization) in mOhm
-    and Resting OCV Self-Discharge Drift (mV/hr) from raw cycler time-series.
-    Dynamically scales step-detection threshold to handle both fast HPPC pulses
-    and slow C/30 characterization tests.
+    O(K log N) Pulse DCIR (R_1s Ohmic, R_10s Polarization) and Resting OCV Drift
+    using binary search (np.searchsorted) so 1M+ row cycler files finish in milliseconds.
     """
     v_col = detect_columns(df)[0]
     t_col, i_col = _find_time_and_current_cols(df)
@@ -364,44 +362,73 @@ def compute_pulse_metrics(df: pd.DataFrame) -> dict:
     if peak_i < 1e-4:
         return {"dcir_1s_mohm": np.nan, "dcir_10s_mohm": np.nan, "ocv_drift_mv_hr": 0.0}
 
+    is_monotonic = bool(np.all(np.diff(t_sec) >= 0))
     step_thresh = min(0.25, max(0.015, 0.35 * peak_i))
-    r1s_list, r10s_list, r_step_fallback = [], [], []
     di = np.diff(i_amps)
-    step_indices = np.where(np.abs(di) >= step_thresh)[0]
+    step_indices = np.flatnonzero(np.abs(di) >= step_thresh)
+
+    # Cap to 400 evenly spaced step edges on massive multi-hundred-cycle files
+    if step_indices.size > 400:
+        sample_pos = np.linspace(0, step_indices.size - 1, 400, dtype=int)
+        step_indices = step_indices[sample_pos]
+
+    r1s_list, r10s_list, r_step_fallback = [], [], []
+    n_pts = len(t_sec)
 
     for idx in step_indices:
         v0 = v[idx]
         i0 = i_amps[idx]
         t0 = t_sec[idx]
 
-        win_1s = np.where((t_sec > t0 + 0.1) & (t_sec <= t0 + 2.2))[0]
-        if win_1s.size > 0:
-            j1 = win_1s[np.argmin(np.abs((t_sec[win_1s] - t0) - 1.0))]
-            delta_i1 = i_amps[j1] - i0
-            if abs(delta_i1) >= step_thresh:
-                r1 = abs((v[j1] - v0) / delta_i1) * 1000.0
-                if 0.1 <= r1 <= 2000.0:
-                    r1s_list.append(r1)
+        if is_monotonic:
+            lo_1s = int(np.searchsorted(t_sec, t0 + 0.1, side="right"))
+            hi_1s = int(np.searchsorted(t_sec, t0 + 2.2, side="right"))
+            if lo_1s < hi_1s:
+                j1 = lo_1s + int(np.argmin(np.abs((t_sec[lo_1s:hi_1s] - t0) - 1.0)))
+                delta_i1 = i_amps[j1] - i0
+                if abs(delta_i1) >= step_thresh:
+                    r1 = abs((v[j1] - v0) / delta_i1) * 1000.0
+                    if 0.1 <= r1 <= 2000.0:
+                        r1s_list.append(r1)
 
-        win_10s = np.where((t_sec >= t0 + 7.0) & (t_sec <= t0 + 13.0))[0]
-        if win_10s.size > 0:
-            j10 = win_10s[np.argmin(np.abs((t_sec[win_10s] - t0) - 10.0))]
-            delta_i10 = i_amps[j10] - i0
-            if abs(delta_i10) >= step_thresh:
-                r10 = abs((v[j10] - v0) / delta_i10) * 1000.0
-                if 0.1 <= r10 <= 2000.0:
-                    r10s_list.append(r10)
+            lo_10s = int(np.searchsorted(t_sec, t0 + 7.0, side="left"))
+            hi_10s = int(np.searchsorted(t_sec, t0 + 13.0, side="right"))
+            if lo_10s < hi_10s:
+                j10 = lo_10s + int(np.argmin(np.abs((t_sec[lo_10s:hi_10s] - t0) - 10.0)))
+                delta_i10 = i_amps[j10] - i0
+                if abs(delta_i10) >= step_thresh:
+                    r10 = abs((v[j10] - v0) / delta_i10) * 1000.0
+                    if 0.1 <= r10 <= 2000.0:
+                        r10s_list.append(r10)
+            else:
+                lo_fb = int(np.searchsorted(t_sec, t0, side="right"))
+                hi_fb = int(np.searchsorted(t_sec, t0 + 65.0, side="right"))
+                if lo_fb < hi_fb:
+                    delta_if = i_amps[lo_fb] - i0
+                    if abs(delta_if) >= step_thresh:
+                        rf = abs((v[lo_fb] - v0) / delta_if) * 1000.0
+                        if 0.1 <= rf <= 2000.0:
+                            r_step_fallback.append(rf)
+        else:
+            hi_loc = min(n_pts, idx + 200)
+            dt_loc = t_sec[idx + 1 : hi_loc] - t0
+            w1 = np.flatnonzero((dt_loc > 0.1) & (dt_loc <= 2.2))
+            if w1.size > 0:
+                j1 = idx + 1 + w1[int(np.argmin(np.abs(dt_loc[w1] - 1.0)))]
+                delta_i1 = i_amps[j1] - i0
+                if abs(delta_i1) >= step_thresh:
+                    r1 = abs((v[j1] - v0) / delta_i1) * 1000.0
+                    if 0.1 <= r1 <= 2000.0:
+                        r1s_list.append(r1)
 
-        # Fallback for slow-rate tests sampled every 15s-60s (e.g., C/30 Neware)
-        if not win_10s.size:
-            win_fb = np.where((t_sec > t0) & (t_sec <= t0 + 65.0))[0]
-            if win_fb.size > 0:
-                jf = win_fb[0]
-                delta_if = i_amps[jf] - i0
-                if abs(delta_if) >= step_thresh:
-                    rf = abs((v[jf] - v0) / delta_if) * 1000.0
-                    if 0.1 <= rf <= 2000.0:
-                        r_step_fallback.append(rf)
+            w10 = np.flatnonzero((dt_loc >= 7.0) & (dt_loc <= 13.0))
+            if w10.size > 0:
+                j10 = idx + 1 + w10[int(np.argmin(np.abs(dt_loc[w10] - 10.0)))]
+                delta_i10 = i_amps[j10] - i0
+                if abs(delta_i10) >= step_thresh:
+                    r10 = abs((v[j10] - v0) / delta_i10) * 1000.0
+                    if 0.1 <= r10 <= 2000.0:
+                        r10s_list.append(r10)
 
     dcir_1s = round(float(np.median(r1s_list)), 2) if r1s_list else np.nan
     if r10s_list:
@@ -418,9 +445,9 @@ def compute_pulse_metrics(df: pd.DataFrame) -> dict:
     is_rest = np.abs(i_amps) < rest_band
     if np.any(is_rest):
         padded = np.concatenate(([False], is_rest, [False]))
-        starts = np.where(padded[1:] & ~padded[:-1])[0]
-        ends = np.where(~padded[1:] & padded[:-1])[0]
-        for s, e in zip(starts, ends):
+        starts = np.flatnonzero(padded[1:] & ~padded[:-1])
+        ends = np.flatnonzero(~padded[1:] & padded[:-1])
+        for s, e in zip(starts[:500], ends[:500]):
             if e - s < 4:
                 continue
             trim_s = s + max(1, int((e - s) * 0.25))
@@ -450,11 +477,6 @@ def compute_dqdv_curve(
     polyorder: int = 3,
     grid_points: int = 400,
 ) -> pd.DataFrame:
-    """
-    Computes Savitzky-Golay smoothed Differential Capacity (dQ/dV in mAh/V) vs. Voltage (V),
-    resolving separate Charge and Discharge capacity columns cleanly so both reaction
-    branches render on Neware (.nda), BioLogic (.mpr), and standard cycler files.
-    """
     v_col, _, cyc_col = detect_columns(df)
     cap_info = resolve_capacity_series(df)
 
@@ -473,9 +495,8 @@ def compute_dqdv_curve(
         work["Cycle"] = pd.to_numeric(df[cyc_col], errors="coerce")
         valid_cycs = work["Cycle"].dropna().unique()
         if len(valid_cycs) > 0:
-            # Prefer the first cycle that contains both Charge and Discharge points
             target_cyc = valid_cycs[0]
-            for c_val in valid_cycs:
+            for c_val in valid_cycs[:50]:
                 sub = work[work["Cycle"] == c_val]
                 if (sub["Branch"] == "Charge").sum() >= 15 and (sub["Branch"] == "Discharge").sum() >= 15:
                     target_cyc = c_val
@@ -496,7 +517,6 @@ def compute_dqdv_curve(
         if len(grp) < 15 or float(grp["Q"].max() - grp["Q"].min()) <= 1e-6:
             continue
 
-        # Aggregate duplicate voltages on flat plateaus before interpolation
         grp_clean = grp.groupby("V", as_index=False)["Q"].mean().sort_values("V")
         v_min, v_max = float(grp_clean["V"].min()), float(grp_clean["V"].max())
         if len(grp_clean) < 10 or (v_max - v_min) < 0.05:
@@ -645,17 +665,11 @@ def build_batch_grading_table(
 
 
 def generate_demo_lfp_batch() -> list[dict]:
-    """
-    Generates a realistic 4-cell LFP 32700 Lot04 dataset with:
-    - 60s OCV rest anchored cleanly at t = 60.0s (6-decimal precision for exact mV/hr drift)
-    - 10s 3.0A HPPC pulse starting at t = 60.0s -> exact R1s (t=61s) and R10s (t=70s)
-    - Full CC Charge and CC Discharge curves (distinct from HPPC_Pulse for clean V-Q plots)
-    """
     specs = [
         ("LFP32700_Lot04_Cell01.nda", 3212.0, 0.0112, 0.0142, 1.8),
         ("LFP32700_Lot04_Cell02.nda", 3198.5, 0.0115, 0.0145, 2.1),
         ("LFP32700_Lot04_Cell03.nda", 3205.0, 0.0114, 0.0144, 1.9),
-        ("LFP32700_Lot04_Cell04.nda", 3191.0, 0.0148, 0.0218, 18.4),  # Flagged Hold cell
+        ("LFP32700_Lot04_Cell04.nda", 3191.0, 0.0148, 0.0218, 18.4),
     ]
     batch = []
     for fname, cap_mah, r1s_ohm, r10s_ohm, drift_mv_hr in specs:
@@ -663,7 +677,6 @@ def generate_demo_lfp_batch() -> list[dict]:
         v_ocv = 3.320
         v_now = v_ocv
 
-        # 1. Pre-pulse OCV rest: t = 0, 10, 20, 30, 40, 50, 60s
         for step_idx in range(7):
             t = step_idx * 10.0
             v_now = v_ocv - (drift_mv_hr / 1000.0) * (t / 3600.0)
@@ -678,7 +691,6 @@ def generate_demo_lfp_batch() -> list[dict]:
                 }
             )
 
-        # 2. 10-second 3.0A HPPC discharge pulse immediately following t = 60.0s
         i_pulse = -3.0
         for dt_p in [1.0, 2.0, 5.0, 10.0]:
             r_eff = r1s_ohm + (r10s_ohm - r1s_ohm) * ((dt_p - 1.0) / 9.0)
@@ -694,7 +706,6 @@ def generate_demo_lfp_batch() -> list[dict]:
                 }
             )
 
-        # 3. CC Charge curve (LFP ~3.34V phase plateau)
         t = 75.0
         n_pts = 120
         q_chg = np.linspace(0, cap_mah * 1.005, n_pts)
@@ -713,7 +724,6 @@ def generate_demo_lfp_batch() -> list[dict]:
             )
             t += 30.0
 
-        # 4. CC Discharge curve (LFP ~3.28V plateau)
         q_dchg = np.linspace(0, cap_mah, n_pts)
         soc_d = 1.0 - (q_dchg / cap_mah)
         v_dchg = 2.55 + 0.72 * (1 / (1 + np.exp(-22 * (soc_d - 0.08)))) + 0.05 * soc_d + 0.25 * (soc_d ** 12)
