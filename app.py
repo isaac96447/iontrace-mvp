@@ -29,6 +29,7 @@ from iontrace_core import (
     prepare_plot_df,
     simulate_rs485_bms_packet,
 )
+from iontrace_core.analytics import resolve_capacity_series
 
 try:
     from iontrace_core.parsers import strip_timezones
@@ -76,9 +77,17 @@ st.markdown(
         color: #FFFFFF !important;
         font-weight: 700 !important;
     }
+    [data-testid="stMetricDelta"] {
+        background-color: #1E293B !important;
+        border: 1px solid #334155 !important;
+        border-radius: 999px !important;
+        padding: 2px 10px !important;
+        width: fit-content !important;
+    }
     [data-testid="stMetricDelta"],
     [data-testid="stMetricDelta"] div {
-        color: #88C0D0 !important;
+        color: #93C5FD !important;
+        font-weight: 500 !important;
     }
     </style>
     """,
@@ -533,9 +542,9 @@ with tab_cycler:
             "👋 **Welcome to Iontrace.** Drag & drop **one or multiple** raw cycler files (`.nda`, `.mpr`, `.csv`, `.xlsx`) on the left sidebar—or switch to **Instant Demo**—to run Multi-Cell Batch Grading (Pulse $R_{1\\text{s}}/R_{10\\text{s}}$ DCIR + OCV Self-Discharge) and Smoothed $dQ/dV$ phase analysis."
         )
         col1, col2, col3 = st.columns(3)
-        col1.metric("Pipeline Status", "Ready", "Pulse DCIR + OCV Drift Active")
-        col2.metric("Supported Hardware", "4 Major Vendors", "Neware, BioLogic, Arbin, Maccor")
-        col3.metric("Electrochemistry", "Smoothed dQ/dV", "Savitzky-Golay Phase Peaks")
+        col1.metric("Pipeline Status", "Ready", "Pulse DCIR + OCV Drift Active", delta_color="off")
+        col2.metric("Supported Hardware", "4 Major Vendors", "Neware, BioLogic, Arbin, Maccor", delta_color="off")
+        col3.metric("Electrochemistry", "Smoothed dQ/dV", "Savitzky-Golay Phase Peaks", delta_color="off")
     else:
         parsed_items = []
         if input_mode == "⚡ Instant Demo (4-Cell LFP Lot04 Preset)":
@@ -596,66 +605,150 @@ with tab_cycler:
 
             if len(parsed_items) > 1:
                 st.subheader(f"📊 Batch Cell-Grading Comparison ({len(batch_df)} Cells — `{lot_tag}`)")
+
+                # Mixed-format / mixed-capacity guard
+                cap_series = pd.to_numeric(batch_df["Discharge Capacity (mAh)"], errors="coerce").dropna()
+                pos_caps = cap_series[cap_series > 0]
+                mixed_schemas = batch_df["Hardware Schema"].nunique() > 1
+                huge_cap_spread = (len(pos_caps) >= 2) and (float(pos_caps.max()) / float(pos_caps.min()) > 2.0)
+                has_zero_cap = (cap_series <= 0).any()
+                if mixed_schemas or huge_cap_spread or has_zero_cap:
+                    st.warning(
+                        "⚠️ **Mixed cell capacities or test formats detected across uploaded files.** "
+                        "Batch-relative deviations (`Cap Dev %` and `DCIR Dev %`) are most meaningful when comparing cells from the same lot and test protocol."
+                    )
+
                 matched_count = int((batch_df["Auto-Grade"] == "Grade A - Matched").sum())
                 outlier_count = len(batch_df) - matched_count
-                cap_series = pd.to_numeric(batch_df["Discharge Capacity (mAh)"], errors="coerce").dropna()
                 mean_batch_cap = float(cap_series.mean()) if not cap_series.empty else 0.0
                 valid_dcir_series = pd.to_numeric(batch_df["DCIR (mΩ)"], errors="coerce").dropna()
-                mean_batch_dcir = f"{float(valid_dcir_series.mean()):.2f} mΩ" if not valid_dcir_series.empty else "N/A"
+                mean_batch_dcir_val = float(valid_dcir_series.mean()) if not valid_dcir_series.empty else np.nan
+                mean_batch_dcir = f"{mean_batch_dcir_val:.2f} mΩ" if pd.notna(mean_batch_dcir_val) else "N/A"
 
                 bm1, bm2, bm3, bm4 = st.columns(4)
-                bm1.metric("Batch Mean Capacity", f"{mean_batch_cap:,.2f} mAh")
-                bm2.metric("Batch Mean DCIR (10s)", mean_batch_dcir)
-                bm3.metric("Grade A - Matched", f"{matched_count} / {len(batch_df)}", "Approved for Pack")
-                bm4.metric("Hold / Flagged Cells", f"{outlier_count}", "DCIR / Drift Outlier" if outlier_count > 0 else "Zero Outliers")
+                bm1.metric("Batch Mean Capacity", f"{mean_batch_cap:,.2f} mAh", f"{len(batch_df)} cells graded", delta_color="off")
+                bm2.metric("Batch Mean DCIR (10s)", mean_batch_dcir, f"Gate ≤ +{max_dcir_dev_pct:.1f}%", delta_color="off")
+                bm3.metric("Grade A - Matched", f"{matched_count} / {len(batch_df)}", "Approved for Pack", delta_color="off")
+                bm4.metric(
+                    "Hold / Flagged Cells",
+                    f"{outlier_count}",
+                    "Review Required" if outlier_count > 0 else "Zero Outliers",
+                    delta_color="off",
+                )
 
+                # Zero-scroll compact grading table
                 display_cols = [
-                    "Cell / File ID", "Discharge Capacity (mAh)", "Capacity Deviation (%)",
-                    "R1s Ohmic (mΩ)", "DCIR (mΩ)", "DCIR Dev (%)",
-                    "OCV Drift (mV/hr)", "Coulombic Efficiency (%)", "Auto-Grade",
+                    "Cell / File ID",
+                    "Discharge Capacity (mAh)",
+                    "Capacity Deviation (%)",
+                    "R1s Ohmic (mΩ)",
+                    "DCIR (mΩ)",
+                    "DCIR Dev (%)",
+                    "OCV Drift (mV/hr)",
+                    "Coulombic Efficiency (%)",
+                    "Auto-Grade",
                 ]
                 available_display = [c for c in display_cols if c in batch_df.columns]
-                st.dataframe(batch_df[available_display], use_container_width=True)
+                st.dataframe(
+                    batch_df[available_display],
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "Cell / File ID": st.column_config.TextColumn("Cell ID", width="medium"),
+                        "Discharge Capacity (mAh)": st.column_config.NumberColumn("Cap (mAh)", format="%.1f"),
+                        "Capacity Deviation (%)": st.column_config.NumberColumn("Cap Dev", format="%.2f%%"),
+                        "R1s Ohmic (mΩ)": st.column_config.NumberColumn("R1s (mΩ)", format="%.2f"),
+                        "DCIR (mΩ)": st.column_config.NumberColumn("R10s (mΩ)", format="%.2f"),
+                        "DCIR Dev (%)": st.column_config.NumberColumn("DCIR Dev", format="%.2f%%"),
+                        "OCV Drift (mV/hr)": st.column_config.NumberColumn("Drift (mV/h)", format="%.2f"),
+                        "Coulombic Efficiency (%)": st.column_config.NumberColumn("CE (%)", format="%.1f%%"),
+                        "Auto-Grade": st.column_config.TextColumn("Auto-Grade", width="medium"),
+                    },
+                )
 
                 bar_colors = ["#00CC96" if str(g).startswith("Grade A") else "#EF4444" for g in batch_df["Auto-Grade"]]
                 y_max_cap = float(cap_series.max()) if not cap_series.empty else 0.0
-                y_upper = y_max_cap * 1.25 if y_max_cap > 0 else 100.0
+                y_upper_cap = y_max_cap * 1.25 if y_max_cap > 0 else 100.0
 
-                fig_batch = go.Figure(
+                fig_cap = go.Figure(
                     data=[
                         go.Bar(
                             x=batch_df["Cell / File ID"],
                             y=batch_df["Discharge Capacity (mAh)"],
                             marker_color=bar_colors,
-                            text=[
-                                f"{d:+.2f}% | {r:.1f}mΩ" if _is_valid_num(r) else f"{d:+.2f}%"
-                                for d, r in zip(batch_df["Capacity Deviation (%)"], batch_df["DCIR (mΩ)"])
-                            ],
+                            text=[f"{c:,.1f}\n({d:+.2f}%)" for c, d in zip(batch_df["Discharge Capacity (mAh)"], batch_df["Capacity Deviation (%)"])],
                             textposition="outside",
                             cliponaxis=False,
                         )
                     ]
                 )
-                fig_batch.add_hline(y=mean_batch_cap, line_dash="dash", line_color="#3B82F6")
-                fig_batch.add_annotation(
+                fig_cap.add_hline(y=mean_batch_cap, line_dash="dash", line_color="#3B82F6")
+                fig_cap.add_annotation(
                     xref="paper",
                     yref="paper",
                     x=1.0,
-                    y=1.08,
-                    text=f"- - - Batch Mean: {mean_batch_cap:,.1f} mAh",
+                    y=1.09,
+                    text=f"- - - Mean: {mean_batch_cap:,.1f} mAh",
                     showarrow=False,
                     xanchor="right",
                     font=dict(color="#2563EB", size=12),
                 )
-                fig_batch.update_layout(
-                    title="Batch Cell Capacity & Pulse DCIR Qualification (Green = Grade A, Red = Hold)",
+                fig_cap.update_layout(
+                    title="Discharge Capacity (Green = Grade A, Red = Hold)",
                     xaxis_title="Cell / File ID",
                     yaxis_title="Discharge Capacity (mAh)",
-                    yaxis_range=[0, y_upper],
+                    yaxis_range=[0, y_upper_cap],
                     margin=dict(t=70),
-                    height=410,
+                    height=390,
                 )
-                st.plotly_chart(fig_batch, use_container_width=True)
+
+                if not valid_dcir_series.empty:
+                    chart_c1, chart_c2 = st.columns(2)
+                    with chart_c1:
+                        st.plotly_chart(fig_cap, use_container_width=True)
+
+                    y_max_dcir = float(valid_dcir_series.max())
+                    y_upper_dcir = max(y_max_dcir, max_dcir_mohm or 0.0) * 1.32
+                    fig_dcir = go.Figure(
+                        data=[
+                            go.Bar(
+                                x=batch_df["Cell / File ID"],
+                                y=batch_df["DCIR (mΩ)"],
+                                marker_color=bar_colors,
+                                text=[
+                                    f"{r:.1f} mΩ ({d:+.1f}%)" if (_is_valid_num(r) and _is_valid_num(d)) else "N/A"
+                                    for r, d in zip(batch_df["DCIR (mΩ)"], batch_df["DCIR Dev (%)"])
+                                ],
+                                textposition="outside",
+                                cliponaxis=False,
+                            )
+                        ]
+                    )
+                    fig_dcir.add_hline(y=mean_batch_dcir_val, line_dash="dash", line_color="#3B82F6")
+                    fig_dcir.add_annotation(
+                        xref="paper",
+                        yref="paper",
+                        x=1.0,
+                        y=1.09,
+                        text=f"- - - Mean DCIR: {mean_batch_dcir_val:.2f} mΩ",
+                        showarrow=False,
+                        xanchor="right",
+                        font=dict(color="#2563EB", size=12),
+                    )
+                    if max_dcir_mohm is not None:
+                        fig_dcir.add_hline(y=max_dcir_mohm, line_dash="dot", line_color="#DC2626")
+                    fig_dcir.update_layout(
+                        title="Pulse DCIR — R10s Resistance Spread (mΩ)",
+                        xaxis_title="Cell / File ID",
+                        yaxis_title="DCIR (mΩ)",
+                        yaxis_range=[0, y_upper_dcir if y_upper_dcir > 0 else 25.0],
+                        margin=dict(t=70),
+                        height=390,
+                    )
+                    with chart_c2:
+                        st.plotly_chart(fig_dcir, use_container_width=True)
+                else:
+                    st.plotly_chart(fig_cap, use_container_width=True)
 
                 st.markdown(f"### 📋 1-Click Client QA Certificate — {client_header}")
                 client_slug = _safe_filename(client_header.split()[0], fallback="Client").capitalize()
@@ -702,20 +795,23 @@ with tab_cycler:
             df = active_item["df"]
             active_name = active_item["name"]
             base_name = _safe_filename(os.path.splitext(active_name)[0], fallback="cell_data")
-            voltage_col, capacity_col, _ = detect_columns(df)
+            voltage_col = detect_columns(df)[0]
+            cap_info = resolve_capacity_series(df)
 
             pulse_kpi = compute_pulse_metrics(df)
-            cap_num = pd.to_numeric(df[capacity_col], errors="coerce").abs().dropna()
-            max_cap = float(cap_num.max()) if not cap_num.empty else 0.0
+            dchg_max = float(cap_info["discharge_mah"].max()) if len(df) > 0 else 0.0
+            comb_max = float(cap_info["combined_mah"].max()) if len(df) > 0 else 0.0
+            active_cap = dchg_max if dchg_max > 1e-6 else comb_max
             r1s_val = pulse_kpi.get("dcir_1s_mohm", np.nan)
             r10s_val = pulse_kpi.get("dcir_10s_mohm", np.nan)
             drift_val = pulse_kpi.get("ocv_drift_mv_hr", np.nan)
 
+            cap_sub = f"{len(df):,} pts (Coulomb est.)" if cap_info["estimated"] else f"{len(df):,} telemetry pts"
             m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Discharge Capacity", f"{max_cap:.2f} mAh", f"{len(df):,} telemetry pts")
-            m2.metric("R1s Ohmic DCIR", _fmt_num(r1s_val, ".2f", " mΩ"), "Pure Electronic/Ionic")
-            m3.metric("R10s Polarization DCIR", _fmt_num(r10s_val, ".2f", " mΩ"), "10s Pulse Total")
-            m4.metric("OCV Self-Discharge", _fmt_num(drift_val, ".2f", " mV/hr", default="0.00 mV/hr"), "Resting OCV Drift")
+            m1.metric("Discharge Capacity", f"{active_cap:,.2f} mAh", cap_sub, delta_color="off")
+            m2.metric("R1s Ohmic DCIR", _fmt_num(r1s_val, ".2f", " mΩ"), "Pure Electronic/Ionic", delta_color="off")
+            m3.metric("R10s Polarization DCIR", _fmt_num(r10s_val, ".2f", " mΩ"), "10s Pulse Total", delta_color="off")
+            m4.metric("OCV Self-Discharge", _fmt_num(drift_val, ".2f", " mV/hr", default="0.00 mV/hr"), "Resting OCV Drift", delta_color="off")
 
             ctrl_col1, ctrl_col2 = st.columns([2, 1])
             with ctrl_col1:
@@ -751,25 +847,35 @@ with tab_cycler:
                 else:
                     st.warning("Insufficient voltage-capacity resolution in this file to compute a dQ/dV curve.")
             else:
-                vq_source = df.copy()
-                vq_source[voltage_col] = pd.to_numeric(vq_source[voltage_col], errors="coerce")
-                vq_source[capacity_col] = pd.to_numeric(vq_source[capacity_col], errors="coerce")
-                vq_source = vq_source.dropna(subset=[voltage_col, capacity_col])
-                if "Status" in vq_source.columns:
-                    non_rest = vq_source[~vq_source["Status"].astype(str).str.lower().str.contains("rest", na=False)]
-                    if not non_rest.empty:
-                        vq_source = non_rest
+                vq_source = pd.DataFrame(
+                    {
+                        "Voltage (V)": pd.to_numeric(df[voltage_col], errors="coerce"),
+                        "Capacity (mAh)": cap_info["combined_mah"],
+                        "Phase": cap_info["branches"],
+                    },
+                    index=df.index,
+                )
+                if "Status" in df.columns:
+                    vq_source["Status"] = df["Status"].astype(str)
+
+                vq_source = vq_source.dropna(subset=["Voltage (V)", "Capacity (mAh)"])
+                active_vq = vq_source[~vq_source["Phase"].isin(["Rest", "Pulse"])]
+                if not active_vq.empty:
+                    vq_source = active_vq
 
                 if not vq_source.empty:
                     plot_df = prepare_plot_df(vq_source, max_points=5000)
-                    trace_color_col = "Status" if ("Status" in plot_df.columns and plot_df["Status"].nunique() <= 25) else None
+                    color_col = (
+                        "Status"
+                        if ("Status" in plot_df.columns and plot_df["Status"].nunique() <= 20)
+                        else "Phase"
+                    )
                     fig_v_cap = px.line(
                         plot_df,
-                        x=capacity_col,
-                        y=voltage_col,
-                        color=trace_color_col,
+                        x="Capacity (mAh)",
+                        y="Voltage (V)",
+                        color=color_col,
                         title=f"Voltage vs. Capacity Profile ({active_name})",
-                        labels={capacity_col: "Capacity (mAh)", voltage_col: "Voltage (V)"},
                     )
                     fig_v_cap.update_traces(line=dict(width=2.5))
                     st.plotly_chart(fig_v_cap, use_container_width=True)
@@ -888,10 +994,10 @@ with tab_bms:
         st.code(f"RX [{port_mode}]: {raw_hex_str}", language="text")
 
         m1, m2, m3, m4 = st.columns(4)
-        m1.metric("SOC Readback", f"{decoded['soc']}%", f"Pack {decoded['pack_v']:.2f} V")
-        m2.metric("Max Cell Delta-V", f"{decoded['delta_mv']} mV", f"Gate ≤ {variant_cfg['max_delta_mv']:.0f} mV")
-        m3.metric("Fault Register", decoded["fault_code"], f"CRC16 {decoded['crc_hex']}")
-        m4.metric("EOL Status", "PASS" if eol_passed else "FAIL", f"Max Temp {decoded['temp_c']}°C")
+        m1.metric("SOC Readback", f"{decoded['soc']}%", f"Pack {decoded['pack_v']:.2f} V", delta_color="off")
+        m2.metric("Max Cell Delta-V", f"{decoded['delta_mv']} mV", f"Gate ≤ {variant_cfg['max_delta_mv']:.0f} mV", delta_color="off")
+        m3.metric("Fault Register", decoded["fault_code"], f"CRC16 {decoded['crc_hex']}", delta_color="off")
+        m4.metric("EOL Status", "PASS" if eol_passed else "FAIL", f"Max Temp {decoded['temp_c']}°C", delta_color="off")
 
         uv_v = variant_cfg["uv_mv"] / 1000.0
         ov_v = variant_cfg["ov_mv"] / 1000.0
@@ -1018,6 +1124,6 @@ with tab_bms:
                     ]
                     if c in trace["lot_cells"].columns
                 ]
-                st.dataframe(trace["lot_cells"][trace_cols], use_container_width=True)
+                st.dataframe(trace["lot_cells"][trace_cols], use_container_width=True, hide_index=True)
             else:
                 st.info("Ingest cells under the same Lot ID in Tab 1 to see upstream cell-level genealogy linked to this pack.")
