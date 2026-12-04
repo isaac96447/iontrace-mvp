@@ -2,6 +2,7 @@ import datetime
 import io
 import json
 import os
+import re
 import numpy as np
 import pandas as pd
 import plotly.express as px
@@ -18,7 +19,6 @@ from iontrace_core import (
     BMS_VARIANT_PROFILES,
     GenealogyStore,
     build_batch_grading_table,
-    compute_dcir_mohm,
     compute_dqdv_curve,
     compute_pulse_metrics,
     compute_qa_analytics,
@@ -29,7 +29,17 @@ from iontrace_core import (
     prepare_plot_df,
     simulate_rs485_bms_packet,
 )
-from iontrace_core.parsers import strip_timezones
+
+try:
+    from iontrace_core.parsers import strip_timezones
+except ImportError:
+    def strip_timezones(df: pd.DataFrame) -> pd.DataFrame:
+        out = df.copy()
+        for col in out.columns:
+            if pd.api.types.is_datetime64tz_dtype(out[col]):
+                out[col] = out[col].dt.tz_localize(None)
+        return out
+
 
 # --- PAGE CONFIGURATION ---
 st.set_page_config(
@@ -78,7 +88,30 @@ st.markdown(
 store = GenealogyStore("iontrace_genealogy.db")
 
 
-# --- PDF & EXCEL EXPORT HELPERS ---
+# --- SAFE FORMATTING & EXPORT HELPERS ---
+def _safe_filename(text: str, fallback: str = "export") -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(text or "").strip()).strip("_")
+    return cleaned or fallback
+
+
+def _is_valid_num(val) -> bool:
+    if val is None or pd.isna(val):
+        return False
+    if isinstance(val, (float, int, np.floating, np.integer)):
+        return bool(np.isfinite(val))
+    return True
+
+
+def _fmt_num(val, fmt: str = ".2f", suffix: str = "", default: str = "N/A") -> str:
+    try:
+        num = float(val)
+        if not np.isfinite(num):
+            return default
+        return f"{num:{fmt}}{suffix}"
+    except (TypeError, ValueError):
+        return default
+
+
 def _pdf_safe(text: str) -> str:
     cleaned = (
         str(text)
@@ -108,7 +141,11 @@ def generate_qa_excel(df: pd.DataFrame, file_name: str, selected_schema: str) ->
     normalized_capped_df = strip_timezones(df.head(100_000))
 
     output = io.BytesIO()
-    with pd.ExcelWriter(output, engine="xlsxwriter") as writer:
+    with pd.ExcelWriter(
+        output,
+        engine="xlsxwriter",
+        engine_kwargs={"options": {"nan_inf_to_errors": True}},
+    ) as writer:
         workbook = writer.book
         title_fmt = workbook.add_format({"bold": True, "font_size": 14, "font_color": "#FFFFFF", "bg_color": "#1E293B", "valign": "vcenter"})
         subtitle_fmt = workbook.add_format({"italic": True, "font_size": 10, "font_color": "#475569", "bg_color": "#F8FAFC", "valign": "vcenter"})
@@ -124,34 +161,35 @@ def generate_qa_excel(df: pd.DataFrame, file_name: str, selected_schema: str) ->
         ws_exec.merge_range("A2:B2", "Automated Electrochemical Ingestion & Hardware Schema Verification Certificate", subtitle_fmt)
         for col_idx, col_name in enumerate(exec_summary_df.columns):
             ws_exec.write(3, col_idx, col_name, header_fmt)
-        for row_idx, row_data in exec_summary_df.iterrows():
-            ws_exec.write(row_idx + 4, 0, row_data["Metric"], bold_key_fmt)
+        for row_num, (_, row_data) in enumerate(exec_summary_df.iterrows()):
+            ws_exec.write(row_num + 4, 0, row_data["Metric"], bold_key_fmt)
             val = row_data["Value"]
             if row_data["Metric"] == "Voltage Window QA Check":
-                ws_exec.write(row_idx + 4, 1, val, pass_fmt if str(val).startswith("PASS") else warn_fmt)
+                fmt = pass_fmt if str(val).startswith("PASS") else warn_fmt
+                ws_exec.write(row_num + 4, 1, val, fmt)
             else:
-                ws_exec.write(row_idx + 4, 1, val, cell_fmt)
+                ws_exec.write(row_num + 4, 1, val if _is_valid_num(val) else "N/A", cell_fmt)
         ws_exec.set_column("A:A", 34)
         ws_exec.set_column("B:B", 68)
 
         cycle_summary_df.to_excel(writer, sheet_name="Cycle_Summary", index=False, startrow=3)
         ws_cyc = writer.sheets["Cycle_Summary"]
-        ws_cyc.merge_range(0, 0, 0, len(cycle_summary_df.columns) - 1, "IONTRACE | CYCLE-BY-CYCLE PERFORMANCE SUMMARY", title_fmt)
-        ws_cyc.merge_range(1, 0, 1, len(cycle_summary_df.columns) - 1, "Charge/Discharge Capacity, Coulombic Efficiency (%), Discharge Energy (Wh), and Voltage Bounds", subtitle_fmt)
+        ws_cyc.merge_range(0, 0, 0, max(1, len(cycle_summary_df.columns) - 1), "IONTRACE | CYCLE-BY-CYCLE PERFORMANCE SUMMARY", title_fmt)
+        ws_cyc.merge_range(1, 0, 1, max(1, len(cycle_summary_df.columns) - 1), "Charge/Discharge Capacity, Coulombic Efficiency (%), Discharge Energy (Wh), and Voltage Bounds", subtitle_fmt)
         for col_idx, col_name in enumerate(cycle_summary_df.columns):
             ws_cyc.write(3, col_idx, col_name, header_fmt)
         for r_idx in range(len(cycle_summary_df)):
             for c_idx in range(len(cycle_summary_df.columns)):
                 val = cycle_summary_df.iloc[r_idx, c_idx]
-                ws_cyc.write(r_idx + 4, c_idx, "N/A" if pd.isna(val) else val, cell_fmt)
-        ws_cyc.set_column(0, len(cycle_summary_df.columns) - 1, 24)
+                ws_cyc.write(r_idx + 4, c_idx, val if _is_valid_num(val) else "N/A", cell_fmt)
+        ws_cyc.set_column(0, max(1, len(cycle_summary_df.columns) - 1), 24)
 
         normalized_capped_df.to_excel(writer, sheet_name="Normalized_Data", index=False, startrow=1)
         ws_norm = writer.sheets["Normalized_Data"]
         ws_norm.merge_range(0, 0, 0, max(1, len(normalized_capped_df.columns) - 1), f"Normalized Time-Series Data ({len(normalized_capped_df):,} rows)", subtitle_fmt)
         for col_idx, col_name in enumerate(normalized_capped_df.columns):
             ws_norm.write(1, col_idx, col_name, header_fmt)
-        ws_norm.set_column(0, len(normalized_capped_df.columns) - 1, 20)
+        ws_norm.set_column(0, max(1, len(normalized_capped_df.columns) - 1), 20)
 
     return output.getvalue()
 
@@ -166,7 +204,11 @@ def generate_batch_qa_excel(
     max_dcir_mohm: float | None = None,
 ) -> bytes:
     output = io.BytesIO()
-    with pd.ExcelWriter(output, engine="xlsxwriter") as writer:
+    with pd.ExcelWriter(
+        output,
+        engine="xlsxwriter",
+        engine_kwargs={"options": {"nan_inf_to_errors": True}},
+    ) as writer:
         workbook = writer.book
         title_fmt = workbook.add_format({"bold": True, "font_size": 14, "font_color": "#FFFFFF", "bg_color": "#0F172A", "valign": "vcenter"})
         subtitle_fmt = workbook.add_format({"italic": True, "font_size": 10, "font_color": "#334155", "bg_color": "#F1F5F9", "valign": "vcenter"})
@@ -186,20 +228,21 @@ def generate_batch_qa_excel(
         clean_batch.to_excel(writer, sheet_name="Batch_Cell_Grading", index=False, startrow=3)
         ws = writer.sheets["Batch_Cell_Grading"]
         ceiling_note = f" (Max {max_dcir_mohm:.1f} mΩ)" if max_dcir_mohm is not None else ""
-        ws.merge_range(0, 0, 0, len(available_cols) - 1, f"{client_header.upper()} - BATCH CELL-GRADING & QA REPORT (VERIFIED BY IONTRACE)", title_fmt)
-        ws.merge_range(1, 0, 1, len(available_cols) - 1, f"Chemistry: {chemistry_label} | Gates: +/-{max_dev_pct:.1f}% Cap Dev, <=+{max_dcir_dev_pct:.1f}% DCIR Dev{ceiling_note}, >={min_ce_pct:.1f}% CE", subtitle_fmt)
+        ws.merge_range(0, 0, 0, max(1, len(available_cols) - 1), f"{client_header.upper()} - BATCH CELL-GRADING & QA REPORT (VERIFIED BY IONTRACE)", title_fmt)
+        ws.merge_range(1, 0, 1, max(1, len(available_cols) - 1), f"Chemistry: {chemistry_label} | Gates: +/-{max_dev_pct:.1f}% Cap Dev, <=+{max_dcir_dev_pct:.1f}% DCIR Dev{ceiling_note}, >={min_ce_pct:.1f}% CE", subtitle_fmt)
         for col_idx, col_name in enumerate(available_cols):
             ws.write(3, col_idx, col_name, header_fmt)
         for r_idx in range(len(clean_batch)):
             for c_idx, col_name in enumerate(available_cols):
                 val = clean_batch.iloc[r_idx, c_idx]
-                if pd.isna(val):
+                if not _is_valid_num(val):
                     ws.write(r_idx + 4, c_idx, "N/A", cell_fmt)
                 elif col_name == "Auto-Grade":
-                    ws.write(r_idx + 4, c_idx, val, pass_fmt if str(val).startswith("Grade A") else hold_fmt)
+                    fmt = pass_fmt if str(val).startswith("Grade A") else hold_fmt
+                    ws.write(r_idx + 4, c_idx, val, fmt)
                 else:
                     ws.write(r_idx + 4, c_idx, val, cell_fmt)
-        ws.set_column(0, len(available_cols) - 1, 20)
+        ws.set_column(0, max(1, len(available_cols) - 1), 20)
     return output.getvalue()
 
 
@@ -233,9 +276,9 @@ def generate_client_batch_qa_pdf(
     cert_id = f"QA-{datetime.datetime.now().strftime('%Y%m%d-%H%M')}"
     test_date = datetime.datetime.now().strftime("%d %b %Y")
     total_cells = len(batch_df)
-    passed_cells = int((batch_df["Auto-Grade"] == "Grade A - Matched").sum())
+    passed_cells = int((batch_df["Auto-Grade"] == "Grade A - Matched").sum()) if total_cells > 0 else 0
     overall_pass = (passed_cells == total_cells) and (total_cells > 0)
-    dcir_gate_str = f"<=+{max_dcir_dev_pct:.1f}% DCIR" + (f" (<={max_dcir_mohm:.1f}mOhm)" if max_dcir_mohm else "")
+    dcir_gate_str = f"<=+{max_dcir_dev_pct:.1f}% DCIR" + (f" (<={max_dcir_mohm:.1f}mOhm)" if max_dcir_mohm is not None else "")
 
     pdf.set_text_color(15, 23, 42)
     pdf.set_font("Helvetica", "B", 9)
@@ -246,18 +289,23 @@ def generate_client_batch_qa_pdf(
     pdf.cell(93, 7, _pdf_safe(f" Gates: +/-{max_dev_pct:.1f}% Cap | {dcir_gate_str} | >={min_ce_pct:.1f}% CE"), border=1, ln=True, fill=True)
     pdf.ln(5)
 
-    mean_cap = float(batch_df["Discharge Capacity (mAh)"].mean()) if total_cells > 0 else 0.0
-    mean_eng = float(batch_df["Discharge Energy (Wh)"].mean()) if total_cells > 0 else 0.0
-    valid_dcir = batch_df["DCIR (mΩ)"].dropna() if (total_cells > 0 and "DCIR (mΩ)" in batch_df.columns) else pd.Series(dtype=float)
+    cap_s = pd.to_numeric(batch_df["Discharge Capacity (mAh)"], errors="coerce").dropna() if total_cells > 0 else pd.Series(dtype=float)
+    eng_s = pd.to_numeric(batch_df["Discharge Energy (Wh)"], errors="coerce").dropna() if total_cells > 0 else pd.Series(dtype=float)
+    valid_dcir = pd.to_numeric(batch_df["DCIR (mΩ)"], errors="coerce").dropna() if (total_cells > 0 and "DCIR (mΩ)" in batch_df.columns) else pd.Series(dtype=float)
+    ce_s = pd.to_numeric(batch_df["Coulombic Efficiency (%)"], errors="coerce").dropna() if total_cells > 0 else pd.Series(dtype=float)
+    vmin_s = pd.to_numeric(batch_df["Min Voltage (V)"], errors="coerce").dropna() if total_cells > 0 else pd.Series(dtype=float)
+    vmax_s = pd.to_numeric(batch_df["Max Voltage (V)"], errors="coerce").dropna() if total_cells > 0 else pd.Series(dtype=float)
+
+    mean_cap_str = f"{float(cap_s.mean()):,.2f} mAh" if not cap_s.empty else "N/A"
+    mean_eng_str = f"{float(eng_s.mean()):,.3f} Wh" if not eng_s.empty else "N/A"
     mean_dcir_str = f"{float(valid_dcir.mean()):.2f} mOhm" if not valid_dcir.empty else "N/A"
-    mean_ce = float(batch_df["Coulombic Efficiency (%)"].mean()) if total_cells > 0 else 0.0
-    v_min_all = float(batch_df["Min Voltage (V)"].min()) if total_cells > 0 else 0.0
-    v_max_all = float(batch_df["Max Voltage (V)"].max()) if total_cells > 0 else 0.0
+    mean_ce_str = f"{float(ce_s.mean()):.2f} %" if not ce_s.empty else "N/A"
+    v_win_str = f"{float(vmin_s.min()):.3f}V - {float(vmax_s.max()):.3f}V" if (not vmin_s.empty and not vmax_s.empty) else "N/A"
 
     pdf.set_font("Helvetica", "B", 11)
     pdf.cell(0, 7, "1. Verified Electrochemical Batch KPIs", ln=True)
     kpi_headers = ["Mean Capacity", "Mean Energy", "Mean DCIR", "Mean CE", "Voltage Window"]
-    kpi_vals = [f"{mean_cap:,.2f} mAh", f"{mean_eng:,.3f} Wh", mean_dcir_str, f"{mean_ce:.2f} %", f"{v_min_all:.3f}V - {v_max_all:.3f}V"]
+    kpi_vals = [mean_cap_str, mean_eng_str, mean_dcir_str, mean_ce_str, v_win_str]
     kpi_widths = [38, 34, 34, 32, 48]
 
     pdf.set_font("Helvetica", "B", 8.5)
@@ -286,20 +334,23 @@ def generate_client_batch_qa_pdf(
     pdf.ln()
 
     pdf.set_font("Helvetica", "", 7.8)
-    for idx, row in batch_df.head(35).iterrows():
-        fill = idx % 2 == 1
+    for row_num, (_, row) in enumerate(batch_df.head(35).iterrows()):
+        fill = (row_num % 2) == 1
         pdf.set_fill_color(248, 250, 252)
         pdf.set_text_color(15, 23, 42)
-        drift_val = row.get("OCV Drift (mV/hr)", np.nan)
-        drift_str = f"{drift_val:.1f}mV/h" if pd.notna(drift_val) else "N/A"
-        pdf.cell(widths[0], 6.5, _pdf_safe(str(row["Cell / File ID"])[:21]), border=1, align="L", fill=fill)
-        pdf.cell(widths[1], 6.5, f"{row['Discharge Capacity (mAh)']:.1f}", border=1, align="C", fill=fill)
-        pdf.cell(widths[2], 6.5, _pdf_safe(f"{row['Capacity Deviation (%)']:+.2f}%"), border=1, align="C", fill=fill)
-        pdf.cell(widths[3], 6.5, _pdf_safe(f"{row['DCIR (mΩ)']:.2f}" if pd.notna(row["DCIR (mΩ)"]) else "N/A"), border=1, align="C", fill=fill)
+        drift_str = _fmt_num(row.get("OCV Drift (mV/hr)", np.nan), ".1f", "mV/h")
+        pdf.cell(widths[0], 6.5, _pdf_safe(str(row.get("Cell / File ID", ""))[:21]), border=1, align="L", fill=fill)
+        pdf.cell(widths[1], 6.5, _pdf_safe(_fmt_num(row.get("Discharge Capacity (mAh)"), ".1f")), border=1, align="C", fill=fill)
+        pdf.cell(widths[2], 6.5, _pdf_safe(_fmt_num(row.get("Capacity Deviation (%)"), "+.2f", "%")), border=1, align="C", fill=fill)
+        pdf.cell(widths[3], 6.5, _pdf_safe(_fmt_num(row.get("DCIR (mΩ)"), ".2f")), border=1, align="C", fill=fill)
         pdf.cell(widths[4], 6.5, _pdf_safe(drift_str), border=1, align="C", fill=fill)
-        pdf.cell(widths[5], 6.5, f"{row['Coulombic Efficiency (%)']:.1f}%", border=1, align="C", fill=fill)
-        grade_str = str(row["Auto-Grade"])
-        pdf.set_text_color(6, 95, 70) if grade_str.startswith("Grade A") else pdf.set_text_color(153, 27, 27)
+        pdf.cell(widths[5], 6.5, _pdf_safe(_fmt_num(row.get("Coulombic Efficiency (%)"), ".1f", "%")), border=1, align="C", fill=fill)
+
+        grade_str = str(row.get("Auto-Grade", "N/A"))
+        if grade_str.startswith("Grade A"):
+            pdf.set_text_color(6, 95, 70)
+        else:
+            pdf.set_text_color(153, 27, 27)
         pdf.set_font("Helvetica", "B", 7.5)
         pdf.cell(widths[6], 6.5, _pdf_safe(grade_str[:22]), border=1, align="C", fill=fill)
         pdf.set_font("Helvetica", "", 7.8)
@@ -325,7 +376,16 @@ def generate_client_batch_qa_pdf(
     return _finalize_pdf_bytes(pdf)
 
 
-def generate_eol_bms_pdf(pack_serial: str, cell_batch_id: str, bms_variant: str, bms_fw_version: str, decoded: dict, raw_hex: str) -> bytes:
+def generate_eol_bms_pdf(
+    pack_serial: str,
+    cell_batch_id: str,
+    bms_variant: str,
+    bms_fw_version: str,
+    decoded: dict,
+    raw_hex: str,
+    uv_v: float = 3.00,
+    ov_v: float = 3.65,
+) -> bytes:
     if not HAS_FPDF:
         raise ImportError("fpdf2 is not installed.")
     pdf = FPDF()
@@ -356,9 +416,14 @@ def generate_eol_bms_pdf(pack_serial: str, cell_batch_id: str, bms_variant: str,
     pdf.cell(95, 6, _pdf_safe(f"Max Delta-V: {decoded['delta_mv']} mV   |   Fault Register: {decoded['fault_code']}"), ln=True)
 
     pdf.ln(3)
-    is_pass = "PASS" in decoded["status"]
-    pdf.set_fill_color(209, 250, 229) if is_pass else pdf.set_fill_color(254, 226, 226)
-    pdf.set_text_color(6, 95, 70) if is_pass else pdf.set_text_color(153, 27, 27)
+    status_upper = str(decoded.get("status", "")).upper()
+    is_pass = ("PASS" in status_upper) and ("FAIL" not in status_upper)
+    if is_pass:
+        pdf.set_fill_color(209, 250, 229)
+        pdf.set_text_color(6, 95, 70)
+    else:
+        pdf.set_fill_color(254, 226, 226)
+        pdf.set_text_color(153, 27, 27)
     pdf.set_font("Helvetica", "B", 10)
     pdf.cell(186, 8.5, _pdf_safe(f"  EOL RESULT: {decoded['status']}"), border=1, ln=True, fill=True)
 
@@ -367,14 +432,15 @@ def generate_eol_bms_pdf(pack_serial: str, cell_batch_id: str, bms_variant: str,
     pdf.set_font("Helvetica", "B", 9)
     pdf.cell(0, 6, "Captured Raw RS485 Frame (Hex):", ln=True)
     pdf.set_font("Courier", "", 7.8)
-    pdf.multi_cell(186, 4.8, raw_hex, border=1)
+    pdf.multi_cell(186, 4.8, _pdf_safe(raw_hex), border=1)
 
     pdf.ln(4)
+    cell_voltages = decoded.get("cell_voltages", [])
     pdf.set_font("Helvetica", "B", 9)
-    pdf.cell(0, 6, f"Individual Cell Voltage Telemetry ({len(decoded['cell_voltages'])}S):", ln=True)
+    pdf.cell(0, 6, f"Individual Cell Voltage Telemetry ({len(cell_voltages)}S):", ln=True)
     pdf.set_font("Helvetica", "", 8)
-    for idx, v in enumerate(decoded["cell_voltages"], start=1):
-        if v < 3.00 or v > 3.65:
+    for idx, v in enumerate(cell_voltages, start=1):
+        if v < uv_v or v > ov_v:
             pdf.set_fill_color(254, 226, 226)
             pdf.set_text_color(153, 27, 27)
         else:
@@ -383,6 +449,8 @@ def generate_eol_bms_pdf(pack_serial: str, cell_batch_id: str, bms_variant: str,
         pdf.cell(46.5, 6, f" Cell {idx:02d}: {v:.3f} V", border=1, fill=True)
         if idx % 4 == 0:
             pdf.ln()
+    if len(cell_voltages) % 4 != 0:
+        pdf.ln()
 
     pdf.ln(10)
     pdf.set_text_color(15, 23, 42)
@@ -415,7 +483,7 @@ if input_mode == "📁 Drag & Drop Cycler Files (Single or Batch)":
 
 st.sidebar.markdown("---")
 st.sidebar.subheader("2. Batch & QA Grading Gates")
-lot_tag = st.sidebar.text_input("Upstream Cell Lot / Batch Tag", value="LOT04")
+lot_tag = st.sidebar.text_input("Upstream Cell Lot / Batch Tag", value="LOT04").strip() or "LOT04"
 cycler_type = st.sidebar.selectbox(
     "Hardware Schema",
     ["Auto-Detect", "Neware (BTS)", "BioLogic (EC-Lab)", "Arbin Instruments", "Maccor"],
@@ -430,13 +498,13 @@ client_preset = st.sidebar.selectbox(
         "Custom Client Name...",
     ],
 )
-client_header = (
-    st.sidebar.text_input("Enter Client Company Name", value="CLIENT BATTERY LAB")
-    if client_preset == "Custom Client Name..."
-    else client_preset
-)
+if client_preset == "Custom Client Name...":
+    raw_client_name = st.sidebar.text_input("Enter Client Company Name", value="CLIENT BATTERY LAB")
+    client_header = raw_client_name.strip() or "CLIENT BATTERY LAB"
+else:
+    client_header = client_preset
 
-chemistry_label = st.sidebar.text_input("Chemistry / Voltage Window", value="LFP 3.2V (2.50V - 3.65V)")
+chemistry_label = st.sidebar.text_input("Chemistry / Voltage Window", value="LFP 3.2V (2.50V - 3.65V)").strip() or "LFP 3.2V"
 max_dev_pct = st.sidebar.slider("Max Capacity Deviation from Mean (%)", 0.5, 10.0, 2.5, 0.5)
 max_dcir_dev_pct = st.sidebar.slider("Max DCIR Spread Above Mean (%)", 1.0, 20.0, 5.0, 0.5)
 max_ocv_drift_mv_hr = st.sidebar.slider("Max OCV Self-Discharge Drift (mV/hr)", 1.0, 30.0, 15.0, 0.5)
@@ -495,30 +563,44 @@ with tab_cycler:
                 max_ocv_drift_mv_hr=max_ocv_drift_mv_hr,
             )
 
-            # Silently persist every parsed cell into iontrace_genealogy.db in the background
-            for item, (_, row) in zip(parsed_items, batch_df.iterrows()):
-                store.record_cell_run(
-                    cell_id=row["Cell / File ID"],
-                    lot_id=lot_tag,
-                    hardware_schema=row["Hardware Schema"],
-                    source_file=item["name"],
-                    file_sha256=item["sha"],
-                    cycles_count=int(row["Cycles"]),
-                    discharge_cap_mah=float(row["Discharge Capacity (mAh)"]),
-                    discharge_energy_wh=float(row["Discharge Energy (Wh)"]),
-                    dcir_mohm=row["DCIR (mΩ)"],
-                    coulombic_eff_pct=float(row["Coulombic Efficiency (%)"]),
-                    min_voltage_v=float(row["Min Voltage (V)"]),
-                    max_voltage_v=float(row["Max Voltage (V)"]),
-                    grade_status=row["Auto-Grade"],
-                )
+            # Persist parsed cells to iontrace_genealogy.db only when batch signature changes
+            batch_sync_sig = (
+                lot_tag,
+                cycler_type,
+                max_dev_pct,
+                max_dcir_dev_pct,
+                max_dcir_mohm,
+                max_ocv_drift_mv_hr,
+                min_ce_pct,
+                tuple(item["sha"] for item in parsed_items),
+            )
+            if st.session_state.get("last_batch_sync_sig") != batch_sync_sig:
+                for item, (_, row) in zip(parsed_items, batch_df.iterrows()):
+                    dcir_clean = None if pd.isna(row["DCIR (mΩ)"]) else float(row["DCIR (mΩ)"])
+                    store.record_cell_run(
+                        cell_id=row["Cell / File ID"],
+                        lot_id=lot_tag,
+                        hardware_schema=row["Hardware Schema"],
+                        source_file=item["name"],
+                        file_sha256=item["sha"],
+                        cycles_count=int(row["Cycles"]),
+                        discharge_cap_mah=float(row["Discharge Capacity (mAh)"]),
+                        discharge_energy_wh=float(row["Discharge Energy (Wh)"]),
+                        dcir_mohm=dcir_clean,
+                        coulombic_eff_pct=float(row["Coulombic Efficiency (%)"]),
+                        min_voltage_v=float(row["Min Voltage (V)"]),
+                        max_voltage_v=float(row["Max Voltage (V)"]),
+                        grade_status=row["Auto-Grade"],
+                    )
+                st.session_state["last_batch_sync_sig"] = batch_sync_sig
 
             if len(parsed_items) > 1:
                 st.subheader(f"📊 Batch Cell-Grading Comparison ({len(batch_df)} Cells — `{lot_tag}`)")
                 matched_count = int((batch_df["Auto-Grade"] == "Grade A - Matched").sum())
                 outlier_count = len(batch_df) - matched_count
-                mean_batch_cap = float(batch_df["Discharge Capacity (mAh)"].mean())
-                valid_dcir_series = batch_df["DCIR (mΩ)"].dropna()
+                cap_series = pd.to_numeric(batch_df["Discharge Capacity (mAh)"], errors="coerce").dropna()
+                mean_batch_cap = float(cap_series.mean()) if not cap_series.empty else 0.0
+                valid_dcir_series = pd.to_numeric(batch_df["DCIR (mΩ)"], errors="coerce").dropna()
                 mean_batch_dcir = f"{float(valid_dcir_series.mean()):.2f} mΩ" if not valid_dcir_series.empty else "N/A"
 
                 bm1, bm2, bm3, bm4 = st.columns(4)
@@ -535,7 +617,10 @@ with tab_cycler:
                 available_display = [c for c in display_cols if c in batch_df.columns]
                 st.dataframe(batch_df[available_display], use_container_width=True)
 
-                bar_colors = ["#00CC96" if g.startswith("Grade A") else "#EF4444" for g in batch_df["Auto-Grade"]]
+                bar_colors = ["#00CC96" if str(g).startswith("Grade A") else "#EF4444" for g in batch_df["Auto-Grade"]]
+                y_max_cap = float(cap_series.max()) if not cap_series.empty else 0.0
+                y_upper = y_max_cap * 1.25 if y_max_cap > 0 else 100.0
+
                 fig_batch = go.Figure(
                     data=[
                         go.Bar(
@@ -543,7 +628,7 @@ with tab_cycler:
                             y=batch_df["Discharge Capacity (mAh)"],
                             marker_color=bar_colors,
                             text=[
-                                f"{d:+.2f}% | {r:.1f}mΩ" if pd.notna(r) else f"{d:+.2f}%"
+                                f"{d:+.2f}% | {r:.1f}mΩ" if _is_valid_num(r) else f"{d:+.2f}%"
                                 for d, r in zip(batch_df["Capacity Deviation (%)"], batch_df["DCIR (mΩ)"])
                             ],
                             textposition="outside",
@@ -551,26 +636,29 @@ with tab_cycler:
                         )
                     ]
                 )
-                fig_batch.add_hline(
-                    y=mean_batch_cap,
-                    line_dash="dash",
-                    line_color="#3B82F6",
-                    annotation_text=f"Batch Mean ({mean_batch_cap:.1f} mAh)",
-                    annotation_position="top left",
-                    annotation_yshift=18,
-                    annotation_font=dict(color="#1D4ED8", size=12),
+                fig_batch.add_hline(y=mean_batch_cap, line_dash="dash", line_color="#3B82F6")
+                fig_batch.add_annotation(
+                    xref="paper",
+                    yref="paper",
+                    x=1.0,
+                    y=1.08,
+                    text=f"- - - Batch Mean: {mean_batch_cap:,.1f} mAh",
+                    showarrow=False,
+                    xanchor="right",
+                    font=dict(color="#2563EB", size=12),
                 )
                 fig_batch.update_layout(
                     title="Batch Cell Capacity & Pulse DCIR Qualification (Green = Grade A, Red = Hold)",
                     xaxis_title="Cell / File ID",
                     yaxis_title="Discharge Capacity (mAh)",
-                    yaxis_range=[0, float(batch_df["Discharge Capacity (mAh)"].max()) * 1.28],
-                    height=400,
+                    yaxis_range=[0, y_upper],
+                    margin=dict(t=70),
+                    height=410,
                 )
                 st.plotly_chart(fig_batch, use_container_width=True)
 
                 st.markdown(f"### 📋 1-Click Client QA Certificate — {client_header}")
-                client_slug = client_header.split()[0].capitalize()
+                client_slug = _safe_filename(client_header.split()[0], fallback="Client").capitalize()
                 batch_excel_bytes = generate_batch_qa_excel(
                     batch_df, client_header, chemistry_label, max_dev_pct, min_ce_pct, max_dcir_dev_pct, max_dcir_mohm
                 )
@@ -613,20 +701,21 @@ with tab_cycler:
 
             df = active_item["df"]
             active_name = active_item["name"]
-            base_name = os.path.splitext(active_name)[0]
+            base_name = _safe_filename(os.path.splitext(active_name)[0], fallback="cell_data")
             voltage_col, capacity_col, _ = detect_columns(df)
 
             pulse_kpi = compute_pulse_metrics(df)
-            m1, m2, m3, m4 = st.columns(4)
-            max_cap = float(df[capacity_col].abs().max()) if pd.api.types.is_numeric_dtype(df[capacity_col]) else 0.0
-            r1s_val = pulse_kpi["dcir_1s_mohm"]
-            r10s_val = pulse_kpi["dcir_10s_mohm"]
-            drift_val = pulse_kpi["ocv_drift_mv_hr"]
+            cap_num = pd.to_numeric(df[capacity_col], errors="coerce").abs().dropna()
+            max_cap = float(cap_num.max()) if not cap_num.empty else 0.0
+            r1s_val = pulse_kpi.get("dcir_1s_mohm", np.nan)
+            r10s_val = pulse_kpi.get("dcir_10s_mohm", np.nan)
+            drift_val = pulse_kpi.get("ocv_drift_mv_hr", np.nan)
 
+            m1, m2, m3, m4 = st.columns(4)
             m1.metric("Discharge Capacity", f"{max_cap:.2f} mAh", f"{len(df):,} telemetry pts")
-            m2.metric("R1s Ohmic DCIR", f"{r1s_val:.2f} mΩ" if pd.notna(r1s_val) else "N/A", "Pure Electronic/Ionic")
-            m3.metric("R10s Polarization DCIR", f"{r10s_val:.2f} mΩ" if pd.notna(r10s_val) else "N/A", "10s Pulse Total")
-            m4.metric("OCV Self-Discharge", f"{drift_val:.2f} mV/hr" if pd.notna(drift_val) else "0.00 mV/hr", "Resting OCV Drift")
+            m2.metric("R1s Ohmic DCIR", _fmt_num(r1s_val, ".2f", " mΩ"), "Pure Electronic/Ionic")
+            m3.metric("R10s Polarization DCIR", _fmt_num(r10s_val, ".2f", " mΩ"), "10s Pulse Total")
+            m4.metric("OCV Self-Discharge", _fmt_num(drift_val, ".2f", " mV/hr", default="0.00 mV/hr"), "Resting OCV Drift")
 
             ctrl_col1, ctrl_col2 = st.columns([2, 1])
             with ctrl_col1:
@@ -662,24 +751,30 @@ with tab_cycler:
                 else:
                     st.warning("Insufficient voltage-capacity resolution in this file to compute a dQ/dV curve.")
             else:
-                vq_source = df.dropna(subset=[voltage_col, capacity_col]).copy()
+                vq_source = df.copy()
+                vq_source[voltage_col] = pd.to_numeric(vq_source[voltage_col], errors="coerce")
+                vq_source[capacity_col] = pd.to_numeric(vq_source[capacity_col], errors="coerce")
+                vq_source = vq_source.dropna(subset=[voltage_col, capacity_col])
                 if "Status" in vq_source.columns:
-                    vq_source = vq_source[~vq_source["Status"].astype(str).str.lower().str.contains("rest", na=False)]
-                if vq_source.empty:
-                    vq_source = df.dropna(subset=[voltage_col, capacity_col]).copy()
-                plot_df = prepare_plot_df(vq_source, max_points=5000)
+                    non_rest = vq_source[~vq_source["Status"].astype(str).str.lower().str.contains("rest", na=False)]
+                    if not non_rest.empty:
+                        vq_source = non_rest
 
-                trace_color_col = "Status" if ("Status" in plot_df.columns and plot_df["Status"].nunique() <= 25) else None
-                fig_v_cap = px.line(
-                    plot_df,
-                    x=capacity_col,
-                    y=voltage_col,
-                    color=trace_color_col,
-                    title=f"Voltage vs. Capacity Profile ({active_name})",
-                    labels={capacity_col: "Capacity (mAh)", voltage_col: "Voltage (V)"},
-                )
-                fig_v_cap.update_traces(line=dict(width=2.5))
-                st.plotly_chart(fig_v_cap, use_container_width=True)
+                if not vq_source.empty:
+                    plot_df = prepare_plot_df(vq_source, max_points=5000)
+                    trace_color_col = "Status" if ("Status" in plot_df.columns and plot_df["Status"].nunique() <= 25) else None
+                    fig_v_cap = px.line(
+                        plot_df,
+                        x=capacity_col,
+                        y=voltage_col,
+                        color=trace_color_col,
+                        title=f"Voltage vs. Capacity Profile ({active_name})",
+                        labels={capacity_col: "Capacity (mAh)", voltage_col: "Voltage (V)"},
+                    )
+                    fig_v_cap.update_traces(line=dict(width=2.5))
+                    st.plotly_chart(fig_v_cap, use_container_width=True)
+                else:
+                    st.warning("No numeric Voltage / Capacity data points found in this file.")
 
             single_excel_bytes = generate_qa_excel(df, active_name, cycler_type)
             single_csv_bytes = df.to_csv(index=False).encode("utf-8")
@@ -709,146 +804,220 @@ with tab_bms:
     st.subheader("End-of-Line (EOL) BMS Frame Decoder & Pack Traceability")
     col_a, col_b, col_c = st.columns(3)
     with col_a:
-        pack_serial = st.text_input("Scan / Enter Pack Barcode", value="JAS-48V100AH-2026-0084")
-        cell_batch_id = st.text_input("Upstream Cell Lot / Batch ID", value=lot_tag)
+        pack_serial = st.text_input("Scan / Enter Pack Barcode", value="JAS-48V100AH-2026-0084").strip() or "PACK-UNLABELED"
+        cell_batch_id = st.text_input("Upstream Cell Lot / Batch ID", value=lot_tag).strip() or lot_tag
     with col_b:
         bms_variant = st.selectbox("BMS Variant Profile", list(BMS_VARIANT_PROFILES.keys()))
         variant_cfg = BMS_VARIANT_PROFILES[bms_variant]
-        bms_fw_version = st.text_input("Flashed BMS Firmware", value=variant_cfg["default_fw"])
+        bms_fw_version = st.text_input("Flashed BMS Firmware", value=variant_cfg["default_fw"]).strip() or variant_cfg["default_fw"]
     with col_c:
         port_mode = st.selectbox("Connection Port", ["Simulator (Demo RS485 Stream)", "COM3", "COM4", "COM5"])
         inject_fault = st.checkbox("Simulate Cell 12 Imbalance / Fault Frame", value=False)
 
+    capture_clicked = st.button("⚡ Capture & Decode Live RS485 Frame", use_container_width=True)
+    current_bms_cfg_sig = (bms_variant, port_mode, inject_fault)
+    serial_error = None
+
     if (
         "bms_raw_pkt" not in st.session_state
-        or st.session_state.get("bms_captured_variant") != bms_variant
-        or st.button("⚡ Capture & Decode Live RS485 Frame", use_container_width=True)
+        or st.session_state.get("bms_cfg_sig") != current_bms_cfg_sig
+        or capture_clicked
     ):
         if port_mode.startswith("COM"):
-            import serial
-
             frame_len = 3 + (variant_cfg["num_cells"] * 2) + 6 + 2
-            with serial.Serial(port_mode, baudrate=9600, timeout=2.0) as ser:
-                raw_pkt = ser.read(frame_len)
+            try:
+                import serial
+
+                with serial.Serial(port_mode, baudrate=9600, timeout=2.0) as ser:
+                    raw_pkt_live = ser.read(frame_len)
+                if len(raw_pkt_live) != frame_len:
+                    serial_error = (
+                        f"Timed out reading `{port_mode}`: expected {frame_len} bytes, received {len(raw_pkt_live)} bytes. "
+                        "Check RS485 wiring/baud rate or switch to **Simulator**."
+                    )
+                else:
+                    st.session_state["bms_raw_pkt"] = raw_pkt_live
+                    st.session_state["bms_cfg_sig"] = current_bms_cfg_sig
+            except Exception as exc:
+                serial_error = (
+                    f"Could not open serial port `{port_mode}` ({exc}). "
+                    "Hardware COM ports require running locally on Windows; switch to **Simulator** on Streamlit Cloud."
+                )
         else:
-            raw_pkt = simulate_rs485_bms_packet(variant_cfg["num_cells"], variant_cfg["nom_mv"], inject_fault=inject_fault)
+            st.session_state["bms_raw_pkt"] = simulate_rs485_bms_packet(
+                variant_cfg["num_cells"],
+                variant_cfg["nom_mv"],
+                inject_fault=inject_fault,
+            )
+            st.session_state["bms_cfg_sig"] = current_bms_cfg_sig
 
-        st.session_state["bms_raw_pkt"] = raw_pkt
-        st.session_state["bms_captured_variant"] = bms_variant
+    if serial_error:
+        st.error(f"🔌 {serial_error}")
 
-    raw_pkt = st.session_state["bms_raw_pkt"]
-    raw_hex_str = " ".join(f"{b:02X}" for b in raw_pkt)
-    decoded = decode_rs485_bms_packet(
-        raw_pkt,
-        num_cells=variant_cfg["num_cells"],
-        uv_mv=variant_cfg["uv_mv"],
-        ov_mv=variant_cfg["ov_mv"],
-        max_delta_mv=variant_cfg["max_delta_mv"],
-    )
-    store.record_eol_frame(
-        pack_serial=pack_serial,
-        lot_id=cell_batch_id,
-        bms_variant=bms_variant,
-        bms_firmware=bms_fw_version,
-        port_source=port_mode,
-        decoded=decoded,
-        raw_hex=raw_hex_str,
-    )
+    if "bms_raw_pkt" in st.session_state and not serial_error:
+        raw_pkt = st.session_state["bms_raw_pkt"]
+        raw_hex_str = " ".join(f"{b:02X}" for b in raw_pkt)
+        decoded = decode_rs485_bms_packet(
+            raw_pkt,
+            num_cells=variant_cfg["num_cells"],
+            uv_mv=variant_cfg["uv_mv"],
+            ov_mv=variant_cfg["ov_mv"],
+            max_delta_mv=variant_cfg["max_delta_mv"],
+        )
 
-    if "PASS" in decoded["status"]:
-        st.success(f"✅ **{decoded['status']}** — Pack `{pack_serial}` verified (Pack: `{decoded['pack_v']} V`, CRC16: `{decoded['crc_hex']}`).")
-    else:
-        st.error(f"🛑 **{decoded['status']}** — Pack `{pack_serial}` tripped EOL gate (`Delta-V = {decoded['delta_mv']} mV`, Fault: `{decoded['fault_code']}`).")
+        eol_sync_sig = (pack_serial, cell_batch_id, bms_variant, bms_fw_version, port_mode, raw_hex_str)
+        if st.session_state.get("last_eol_sync_sig") != eol_sync_sig:
+            store.record_eol_frame(
+                pack_serial=pack_serial,
+                lot_id=cell_batch_id,
+                bms_variant=bms_variant,
+                bms_firmware=bms_fw_version,
+                port_source=port_mode,
+                decoded=decoded,
+                raw_hex=raw_hex_str,
+            )
+            st.session_state["last_eol_sync_sig"] = eol_sync_sig
 
-    st.code(f"RX [{port_mode}]: {raw_hex_str}", language="text")
+        status_upper = str(decoded.get("status", "")).upper()
+        eol_passed = ("PASS" in status_upper) and ("FAIL" not in status_upper)
+        if eol_passed:
+            st.success(f"✅ **{decoded['status']}** — Pack `{pack_serial}` verified (Pack: `{decoded['pack_v']} V`, CRC16: `{decoded['crc_hex']}`).")
+        else:
+            st.error(f"🛑 **{decoded['status']}** — Pack `{pack_serial}` tripped EOL gate (`Delta-V = {decoded['delta_mv']} mV`, Fault: `{decoded['fault_code']}`).")
 
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("SOC Readback", f"{decoded['soc']}%", f"Pack {decoded['pack_v']:.2f} V")
-    m2.metric("Max Cell Delta-V", f"{decoded['delta_mv']} mV", f"Gate ≤ {variant_cfg['max_delta_mv']:.0f} mV")
-    m3.metric("Fault Register", decoded["fault_code"], f"CRC16 {decoded['crc_hex']}")
-    m4.metric("EOL Status", "PASS" if "PASS" in decoded["status"] else "FAIL", f"Max Temp {decoded['temp_c']}°C")
+        st.code(f"RX [{port_mode}]: {raw_hex_str}", language="text")
 
-    cell_df = pd.DataFrame(
-        {"Cell": [f"C{i:02d}" for i in range(1, variant_cfg["num_cells"] + 1)], "Voltage (V)": decoded["cell_voltages"]}
-    )
-    st.bar_chart(cell_df.set_index("Cell"))
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("SOC Readback", f"{decoded['soc']}%", f"Pack {decoded['pack_v']:.2f} V")
+        m2.metric("Max Cell Delta-V", f"{decoded['delta_mv']} mV", f"Gate ≤ {variant_cfg['max_delta_mv']:.0f} mV")
+        m3.metric("Fault Register", decoded["fault_code"], f"CRC16 {decoded['crc_hex']}")
+        m4.metric("EOL Status", "PASS" if eol_passed else "FAIL", f"Max Temp {decoded['temp_c']}°C")
 
-    st.markdown("### 📋 Pack QA Certificate & EU Digital Battery Passport")
-    trace_df = pd.DataFrame(
-        [
-            {
-                "Timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "Pack_Serial": pack_serial,
-                "Cell_Batch_ID": cell_batch_id,
-                "BMS_Variant": bms_variant,
-                "BMS_Firmware": bms_fw_version,
-                "Pack_V": decoded["pack_v"],
-                "SOC_Pct": decoded["soc"],
-                "Delta_mV": decoded["delta_mv"],
-                "Fault_Register": decoded["fault_code"],
-                "EOL_Status": decoded["status"],
+        uv_v = variant_cfg["uv_mv"] / 1000.0
+        ov_v = variant_cfg["ov_mv"] / 1000.0
+        cell_voltages = decoded["cell_voltages"]
+        cell_labels = [f"C{i:02d}" for i in range(1, len(cell_voltages) + 1)]
+        cell_colors = ["#EF4444" if (v < uv_v or v > ov_v) else "#2563EB" for v in cell_voltages]
+        min_cv = min(cell_voltages) if cell_voltages else 0.0
+        max_cv = max(cell_voltages) if cell_voltages else 4.0
+
+        fig_cells = go.Figure(
+            data=[
+                go.Bar(
+                    x=cell_labels,
+                    y=cell_voltages,
+                    marker_color=cell_colors,
+                    text=[f"{v:.3f}V" for v in cell_voltages],
+                    textposition="outside",
+                    cliponaxis=False,
+                )
+            ]
+        )
+        fig_cells.update_layout(
+            title=f"Individual Cell Voltages ({len(cell_voltages)}S) — Safe Window: {uv_v:.2f}V to {ov_v:.2f}V",
+            xaxis_title="Cell Index",
+            yaxis_title="Voltage (V)",
+            yaxis_range=[max(0.0, min_cv - 0.15), max_cv + 0.15],
+            height=340,
+            margin=dict(t=55),
+        )
+        st.plotly_chart(fig_cells, use_container_width=True)
+
+        st.markdown("### 📋 Pack QA Certificate & EU Digital Battery Passport")
+        trace_df = pd.DataFrame(
+            [
+                {
+                    "Timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "Pack_Serial": pack_serial,
+                    "Cell_Batch_ID": cell_batch_id,
+                    "BMS_Variant": bms_variant,
+                    "BMS_Firmware": bms_fw_version,
+                    "Pack_V": decoded["pack_v"],
+                    "SOC_Pct": decoded["soc"],
+                    "Delta_mV": decoded["delta_mv"],
+                    "Fault_Register": decoded["fault_code"],
+                    "EOL_Status": decoded["status"],
+                }
+            ]
+        )
+
+        if hasattr(store, "export_battery_passport"):
+            passport_payload = store.export_battery_passport(pack_serial, manufacturer_name=client_header)
+        else:
+            passport_payload = {
+                "regulationReference": "Regulation (EU) 2023/1542",
+                "batteryPackSerial": pack_serial,
+                "manufacturer": client_header,
+                "upstreamCellLotId": cell_batch_id,
+                "bmsHardwareVariant": bms_variant,
+                "bmsFirmwareVersion": bms_fw_version,
+                "eolQualificationStatus": decoded["status"],
+                "verifiedPackVoltageV": decoded["pack_v"],
+                "maxCellVoltageSpreadMv": decoded["delta_mv"],
+                "modbusCrc16Checksum": decoded["crc_hex"],
             }
-        ]
-    )
 
-    if hasattr(store, "export_battery_passport"):
-        passport_payload = store.export_battery_passport(pack_serial, manufacturer_name=client_header)
-    else:
-        passport_payload = {
-            "regulationReference": "Regulation (EU) 2023/1542",
-            "batteryPackSerial": pack_serial,
-            "manufacturer": client_header,
-            "upstreamCellLotId": cell_batch_id,
-            "bmsHardwareVariant": bms_variant,
-            "bmsFirmwareVersion": bms_fw_version,
-            "eolQualificationStatus": decoded["status"],
-            "verifiedPackVoltageV": decoded["pack_v"],
-            "maxCellVoltageSpreadMv": decoded["delta_mv"],
-            "modbusCrc16Checksum": decoded["crc_hex"],
-        }
-
-    trace_csv_bytes = trace_df.to_csv(index=False).encode("utf-8")
-    passport_json_bytes = json.dumps(passport_payload, indent=2).encode("utf-8")
-    eol_pdf_bytes = (
-        generate_eol_bms_pdf(pack_serial, cell_batch_id, bms_variant, bms_fw_version, decoded, raw_hex_str)
-        if HAS_FPDF
-        else None
-    )
-
-    eol_cols = st.columns(3 if eol_pdf_bytes is not None else 2)
-    with eol_cols[0]:
-        st.download_button(
-            label="📊 Download Traceability Log (.csv)",
-            data=trace_csv_bytes,
-            file_name=f"EOL_Traceability_{pack_serial}.csv",
-            mime="text/csv",
-            use_container_width=True,
+        safe_pack_slug = _safe_filename(pack_serial, fallback="PACK")
+        trace_csv_bytes = trace_df.to_csv(index=False).encode("utf-8")
+        passport_json_bytes = json.dumps(passport_payload, indent=2).encode("utf-8")
+        eol_pdf_bytes = (
+            generate_eol_bms_pdf(
+                pack_serial,
+                cell_batch_id,
+                bms_variant,
+                bms_fw_version,
+                decoded,
+                raw_hex_str,
+                uv_v=uv_v,
+                ov_v=ov_v,
+            )
+            if HAS_FPDF
+            else None
         )
-    if eol_pdf_bytes is not None:
-        with eol_cols[1]:
+
+        eol_cols = st.columns(3 if eol_pdf_bytes is not None else 2)
+        with eol_cols[0]:
             st.download_button(
-                label="📄 Download EOL QA Certificate (.pdf)",
-                data=eol_pdf_bytes,
-                file_name=f"EOL_QA_{pack_serial}.pdf",
-                mime="application/pdf",
+                label="📊 Download Traceability Log (.csv)",
+                data=trace_csv_bytes,
+                file_name=f"EOL_Traceability_{safe_pack_slug}.csv",
+                mime="text/csv",
                 use_container_width=True,
             )
-    with eol_cols[-1]:
-        st.download_button(
-            label="🌐 Download EU Battery Passport (.json)",
-            data=passport_json_bytes,
-            file_name=f"EU_Battery_Passport_{pack_serial}.json",
-            mime="application/json",
-            use_container_width=True,
-        )
+        if eol_pdf_bytes is not None:
+            with eol_cols[1]:
+                st.download_button(
+                    label="📄 Download EOL QA Certificate (.pdf)",
+                    data=eol_pdf_bytes,
+                    file_name=f"EOL_QA_{safe_pack_slug}.pdf",
+                    mime="application/pdf",
+                    use_container_width=True,
+                )
+        with eol_cols[-1]:
+            st.download_button(
+                label="🌐 Download EU Battery Passport (.json)",
+                data=passport_json_bytes,
+                file_name=f"EU_Battery_Passport_{safe_pack_slug}.json",
+                mime="application/json",
+                use_container_width=True,
+            )
 
-    with st.expander("🧬 View Upstream Cell Genealogy & Lot Root-Cause History"):
-        trace = store.trace_pack_root_cause(pack_serial)
-        if trace["found"] and not trace["lot_cells"].empty:
-            st.caption(f"Showing all cells linked to upstream lot `{trace['pack']['lot_id']}` (ranked by DCIR):")
-            st.dataframe(
-                trace["lot_cells"][["cell_id", "hardware_schema", "discharge_cap_mah", "dcir_mohm", "coulombic_eff_pct", "grade_status"]],
-                use_container_width=True,
-            )
-        else:
-            st.info("Ingest cells under the same Lot ID in Tab 1 to see upstream cell-level genealogy linked to this pack.")
+        with st.expander("🧬 View Upstream Cell Genealogy & Lot Root-Cause History"):
+            trace = store.trace_pack_root_cause(pack_serial)
+            if trace.get("found") and not trace["lot_cells"].empty:
+                st.caption(f"Showing all cells linked to upstream lot `{trace['pack']['lot_id']}` (ranked by DCIR):")
+                trace_cols = [
+                    c
+                    for c in [
+                        "cell_id",
+                        "hardware_schema",
+                        "discharge_cap_mah",
+                        "dcir_mohm",
+                        "coulombic_eff_pct",
+                        "grade_status",
+                    ]
+                    if c in trace["lot_cells"].columns
+                ]
+                st.dataframe(trace["lot_cells"][trace_cols], use_container_width=True)
+            else:
+                st.info("Ingest cells under the same Lot ID in Tab 1 to see upstream cell-level genealogy linked to this pack.")
