@@ -2,6 +2,7 @@ import datetime
 import io
 import json
 import os
+import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
@@ -627,7 +628,6 @@ with tab_cycler:
             m3.metric("R10s Polarization DCIR", f"{r10s_val:.2f} mΩ" if pd.notna(r10s_val) else "N/A", "10s Pulse Total")
             m4.metric("OCV Self-Discharge", f"{drift_val:.2f} mV/hr" if pd.notna(drift_val) else "0.00 mV/hr", "Resting OCV Drift")
 
-            # Toggle between Voltage vs. Capacity and Savitzky-Golay Smoothed dQ/dV Phase Curve
             ctrl_col1, ctrl_col2 = st.columns([2, 1])
             with ctrl_col1:
                 curve_view = st.radio(
