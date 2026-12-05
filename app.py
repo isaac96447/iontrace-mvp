@@ -1,4 +1,5 @@
 import datetime
+import hashlib
 import io
 import json
 import os
@@ -38,7 +39,7 @@ except ImportError:
     def strip_timezones(df: pd.DataFrame) -> pd.DataFrame:
         out = df.copy()
         for col in out.columns:
-            if pd.api.types.is_datetime64tz_dtype(out[col]):
+            if isinstance(out[col].dtype, pd.DatetimeTZDtype):
                 out[col] = out[col].dt.tz_localize(None)
         return out
 
@@ -151,14 +152,19 @@ def _finalize_pdf_bytes(pdf: "FPDF") -> bytes:
 @st.cache_data(show_spinner=False, max_entries=6)
 def cached_parse_cycler_file(raw_bytes: bytes, file_name: str) -> tuple[pd.DataFrame, str]:
     df_parsed = parse_cycler_file(raw_bytes, file_name)
-    file_sha = store.compute_sha256(raw_bytes)
+    file_sha = hashlib.sha256(raw_bytes).hexdigest()
     return df_parsed, file_sha
 
 
-@st.cache_data(show_spinner=False)
-def generate_qa_excel(df: pd.DataFrame, file_name: str, selected_schema: str) -> bytes:
-    exec_summary_df, cycle_summary_df, _, _ = compute_qa_analytics(df, file_name, selected_schema)
-    normalized_capped_df = strip_timezones(df.head(100_000))
+@st.cache_data(show_spinner=False, max_entries=6)
+def cached_df_to_csv(_df: pd.DataFrame, file_sha: str) -> bytes:
+    return _df.to_csv(index=False).encode("utf-8")
+
+
+@st.cache_data(show_spinner=False, max_entries=6)
+def generate_qa_excel(_df: pd.DataFrame, file_sha: str, file_name: str, selected_schema: str) -> bytes:
+    exec_summary_df, cycle_summary_df, _, _ = compute_qa_analytics(_df, file_name, selected_schema)
+    normalized_capped_df = strip_timezones(_df.head(100_000))
 
     output = io.BytesIO()
     with pd.ExcelWriter(
@@ -278,6 +284,7 @@ def generate_client_batch_qa_pdf(
     if not HAS_FPDF:
         raise ImportError("fpdf2 is not installed.")
     pdf = FPDF(orientation="P", unit="mm", format="A4")
+    pdf.set_margins(left=12, top=12, right=12)
     pdf.set_auto_page_break(auto=True, margin=15)
     pdf.add_page()
 
@@ -286,11 +293,10 @@ def generate_client_batch_qa_pdf(
     pdf.set_xy(12, 8)
     pdf.set_font("Helvetica", "B", 14)
     pdf.set_text_color(255, 255, 255)
-    pdf.cell(0, 8, _pdf_safe(f"{client_header.upper()} - QUALITY ASSURANCE CERTIFICATE"), ln=True)
-    pdf.set_x(12)
+    pdf.cell(186, 8, _pdf_safe(f"{client_header.upper()} - QUALITY ASSURANCE CERTIFICATE"), ln=True)
     pdf.set_font("Helvetica", "", 9.5)
     pdf.set_text_color(148, 163, 184)
-    pdf.cell(0, 6, "Cell & Pack Batch Qualification Certificate  |  Verified by IONTRACE", ln=True)
+    pdf.cell(186, 6, "Cell & Pack Batch Qualification Certificate  |  Verified by IONTRACE", ln=True)
     pdf.ln(10)
 
     cert_id = f"QA-{datetime.datetime.now().strftime('%Y%m%d-%H%M')}"
@@ -323,7 +329,7 @@ def generate_client_batch_qa_pdf(
     v_win_str = f"{float(vmin_s.min()):.3f}V - {float(vmax_s.max()):.3f}V" if (not vmin_s.empty and not vmax_s.empty) else "N/A"
 
     pdf.set_font("Helvetica", "B", 11)
-    pdf.cell(0, 7, "1. Verified Electrochemical Batch KPIs", ln=True)
+    pdf.cell(186, 7, "1. Verified Electrochemical Batch KPIs", ln=True)
     kpi_headers = ["Mean Capacity", "Mean Energy", "Mean DCIR", "Mean CE", "Voltage Window"]
     kpi_vals = [mean_cap_str, mean_eng_str, mean_dcir_str, mean_ce_str, v_win_str]
     kpi_widths = [38, 34, 34, 32, 48]
@@ -342,7 +348,7 @@ def generate_client_batch_qa_pdf(
     pdf.ln(11)
 
     pdf.set_font("Helvetica", "B", 11)
-    pdf.cell(0, 7, _pdf_safe(f"2. Cell / Pack Batch Grading Breakdown ({passed_cells} of {total_cells} Matched)"), ln=True)
+    pdf.cell(186, 7, _pdf_safe(f"2. Cell / Pack Batch Grading Breakdown ({passed_cells} of {total_cells} Matched)"), ln=True)
     headers = ["Cell / File ID", "Cap (mAh)", "Cap Dev", "DCIR (mOhm)", "OCV Drift", "CE (%)", "Auto-Grade"]
     widths = [40, 22, 19, 24, 23, 18, 40]
 
@@ -408,32 +414,31 @@ def generate_eol_bms_pdf(
 ) -> bytes:
     if not HAS_FPDF:
         raise ImportError("fpdf2 is not installed.")
-    pdf = FPDF()
+    pdf = FPDF(orientation="P", unit="mm", format="A4")
+    pdf.set_margins(left=12, top=12, right=12)
     pdf.set_auto_page_break(auto=True, margin=14)
     pdf.add_page()
+
     pdf.set_fill_color(15, 23, 42)
     pdf.rect(0, 0, 210, 32, "F")
     pdf.set_text_color(255, 255, 255)
     pdf.set_font("Helvetica", "B", 13.5)
     pdf.set_xy(12, 8)
-    pdf.cell(0, 8, "END-OF-LINE (EOL) BMS TEST & TRACEABILITY CERTIFICATE", ln=True)
+    pdf.cell(186, 8, "END-OF-LINE (EOL) BMS TEST & TRACEABILITY CERTIFICATE", ln=True)
     pdf.set_font("Helvetica", "", 9)
     pdf.set_text_color(148, 163, 184)
-    pdf.set_x(12)
-    pdf.cell(0, 6, _pdf_safe(f"Pack Serial: {pack_serial}   |   BMS Variant: {bms_variant}"), ln=True)
+    pdf.cell(186, 6, _pdf_safe(f"Pack Serial: {pack_serial}   |   BMS Variant: {bms_variant}"), ln=True)
 
     pdf.set_text_color(30, 41, 59)
     pdf.set_xy(12, 38)
     pdf.set_font("Helvetica", "B", 9.5)
     ts_str = datetime.datetime.now().strftime("%d %b %Y, %H:%M:%S IST")
-    pdf.cell(95, 6, _pdf_safe(f"Timestamp: {ts_str}"))
-    pdf.cell(95, 6, _pdf_safe(f"Cell Lot / Batch ID: {cell_batch_id}"), ln=True)
-    pdf.set_x(12)
-    pdf.cell(95, 6, _pdf_safe(f"BMS Firmware: {bms_fw_version}"))
-    pdf.cell(95, 6, _pdf_safe(f"Pack Voltage: {decoded['pack_v']:.2f} V  |  CRC16: {decoded['crc_hex']}"), ln=True)
-    pdf.set_x(12)
-    pdf.cell(95, 6, _pdf_safe(f"SOC Readback: {decoded['soc']}%   |   Max Temp: {decoded['temp_c']} C"))
-    pdf.cell(95, 6, _pdf_safe(f"Max Delta-V: {decoded['delta_mv']} mV   |   Fault Register: {decoded['fault_code']}"), ln=True)
+    pdf.cell(93, 6, _pdf_safe(f"Timestamp: {ts_str}"))
+    pdf.cell(93, 6, _pdf_safe(f"Cell Lot / Batch ID: {cell_batch_id}"), ln=True)
+    pdf.cell(93, 6, _pdf_safe(f"BMS Firmware: {bms_fw_version}"))
+    pdf.cell(93, 6, _pdf_safe(f"Pack Voltage: {decoded['pack_v']:.2f} V  |  CRC16: {decoded['crc_hex']}"), ln=True)
+    pdf.cell(93, 6, _pdf_safe(f"SOC Readback: {decoded['soc']}%   |   Max Temp: {decoded['temp_c']} C"))
+    pdf.cell(93, 6, _pdf_safe(f"Max Delta-V: {decoded['delta_mv']} mV   |   Fault Register: {decoded['fault_code']}"), ln=True)
 
     pdf.ln(3)
     status_upper = str(decoded.get("status", "")).upper()
@@ -450,14 +455,14 @@ def generate_eol_bms_pdf(
     pdf.ln(5)
     pdf.set_text_color(15, 23, 42)
     pdf.set_font("Helvetica", "B", 9)
-    pdf.cell(0, 6, "Captured Raw RS485 Frame (Hex):", ln=True)
+    pdf.cell(186, 6, "Captured Raw RS485 Frame (Hex):", ln=True)
     pdf.set_font("Courier", "", 7.8)
     pdf.multi_cell(186, 4.8, _pdf_safe(raw_hex), border=1)
 
     pdf.ln(4)
     cell_voltages = decoded.get("cell_voltages", [])
     pdf.set_font("Helvetica", "B", 9)
-    pdf.cell(0, 6, f"Individual Cell Voltage Telemetry ({len(cell_voltages)}S):", ln=True)
+    pdf.cell(186, 6, f"Individual Cell Voltage Telemetry ({len(cell_voltages)}S):", ln=True)
     pdf.set_font("Helvetica", "", 8)
     for idx, v in enumerate(cell_voltages, start=1):
         if v < uv_v or v > ov_v:
@@ -475,8 +480,8 @@ def generate_eol_bms_pdf(
     pdf.ln(10)
     pdf.set_text_color(15, 23, 42)
     pdf.set_font("Helvetica", "B", 9)
-    pdf.cell(95, 6, "EOL Line Operator: ______________________")
-    pdf.cell(95, 6, "QA Sign-Off: ______________________", ln=True)
+    pdf.cell(93, 6, "EOL Line Operator: ______________________")
+    pdf.cell(93, 6, "QA Sign-Off: ______________________", ln=True)
     return _finalize_pdf_bytes(pdf)
 
 
@@ -553,6 +558,8 @@ tab_cycler, tab_sim, tab_bms = st.tabs([
 # ==============================================================================
 with tab_cycler:
     if input_mode == "📁 Drag & Drop Cycler Files (Single or Batch)" and not uploaded_files:
+        st.session_state.pop("latest_batch_df", None)
+        st.session_state.pop("latest_batch_source", None)
         st.info(
             "👋 **Welcome to Iontrace.** Drag & drop **one or multiple** raw cycler files (`.nda`, `.mpr`, `.csv`, `.xlsx`) on the left sidebar—or switch to **Instant Demo**—to run Multi-Cell Batch Grading (Pulse $R_{1\\text{s}}/R_{10\\text{s}}$ DCIR + OCV Self-Discharge) and Smoothed $dQ/dV$ phase analysis."
         )
@@ -564,7 +571,7 @@ with tab_cycler:
         parsed_items = []
         if input_mode == "⚡ Instant Demo (4-Cell LFP Lot04 Preset)":
             for item in generate_demo_lfp_batch():
-                sha = store.compute_sha256(item["name"].encode("utf-8"))
+                sha = hashlib.sha256(item["name"].encode("utf-8")).hexdigest()
                 parsed_items.append({"name": item["name"], "df": item["df"], "sha": sha})
         else:
             with st.spinner(f"⚡ Parsing {len(uploaded_files)} file(s) and computing Pulse DCIR, OCV Drift & Capacity KPIs..."):
@@ -575,7 +582,10 @@ with tab_cycler:
                     except Exception as err:
                         st.warning(f"Skipped **{f.name}**: {err}")
 
-        if parsed_items:
+        if not parsed_items:
+            st.session_state.pop("latest_batch_df", None)
+            st.session_state.pop("latest_batch_source", None)
+        else:
             batch_df = build_batch_grading_table(
                 parsed_items=parsed_items,
                 selected_schema=cycler_type,
@@ -586,6 +596,11 @@ with tab_cycler:
                 max_ocv_drift_mv_hr=max_ocv_drift_mv_hr,
             )
             st.session_state["latest_batch_df"] = batch_df
+            st.session_state["latest_batch_source"] = (
+                f"Instant Demo ({lot_tag})"
+                if input_mode.startswith("⚡")
+                else f"{len(parsed_items)} uploaded file(s) ({lot_tag})"
+            )
 
             # Persist parsed cells to iontrace_genealogy.db only when batch signature changes
             batch_sync_sig = (
@@ -809,6 +824,7 @@ with tab_cycler:
 
             df = active_item["df"]
             active_name = active_item["name"]
+            active_sha = active_item["sha"]
             base_name = _safe_filename(os.path.splitext(active_name)[0], fallback="cell_data")
             voltage_col = detect_columns(df)[0]
             cap_info = resolve_capacity_series(df)
@@ -897,10 +913,19 @@ with tab_cycler:
                 else:
                     st.warning("No numeric Voltage / Capacity data points found in this file.")
 
-            # On-demand export for large files (>50,000 rows) to prevent memory/CPU stalls
-            if len(df) <= 50_000:
-                single_excel_bytes = generate_qa_excel(df, active_name, cycler_type)
-                single_csv_bytes = df.to_csv(index=False).encode("utf-8")
+            # On-demand persistent export for large files (>50,000 rows)
+            export_key = (active_sha, cycler_type)
+            exports_ready = (len(df) <= 50_000) or (st.session_state.get("large_export_ready_key") == export_key)
+
+            if not exports_ready:
+                if st.button(f"⚙️ Prepare Large-File Exports ({len(df):,} rows)", use_container_width=True):
+                    st.session_state["large_export_ready_key"] = export_key
+                    exports_ready = True
+
+            if exports_ready:
+                with st.spinner("Preparing Excel QA report and normalized CSV..."):
+                    single_excel_bytes = generate_qa_excel(df, active_sha, active_name, cycler_type)
+                    single_csv_bytes = cached_df_to_csv(df, active_sha)
                 c_exp1, c_exp2 = st.columns(2)
                 with c_exp1:
                     st.download_button(
@@ -918,31 +943,6 @@ with tab_cycler:
                         mime="text/csv",
                         use_container_width=True,
                     )
-            else:
-                if st.button(
-                    f"⚙️ Prepare Large-File Exports ({len(df):,} rows)",
-                    use_container_width=True,
-                ):
-                    with st.spinner("Building QA Excel workbook and normalized CSV..."):
-                        single_excel_bytes = generate_qa_excel(df, active_name, cycler_type)
-                        single_csv_bytes = df.to_csv(index=False).encode("utf-8")
-                    c_exp1, c_exp2 = st.columns(2)
-                    with c_exp1:
-                        st.download_button(
-                            label=f"📊 Download Single-Cell Excel QA ({base_name}.xlsx)",
-                            data=single_excel_bytes,
-                            file_name=f"Iontrace_QA_Report_{base_name}.xlsx",
-                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                            use_container_width=True,
-                        )
-                    with c_exp2:
-                        st.download_button(
-                            label=f"📥 Download Normalized CSV ({base_name}.csv)",
-                            data=single_csv_bytes,
-                            file_name=f"Iontrace_Normalized_{base_name}.csv",
-                            mime="text/csv",
-                            use_container_width=True,
-                        )
 
 # ==============================================================================
 # TAB 2 (MIDDLE): VIRTUAL PACK & BMS STRESS SIMULATOR
@@ -955,11 +955,14 @@ with tab_sim:
     )
 
     sim_batch_df = st.session_state.get("latest_batch_df", None)
+    sim_source_label = st.session_state.get("latest_batch_source", None)
     if sim_batch_df is None:
         st.info(
             "Using default **LFP 32700 Lot04** cell parameters (`14.4 mΩ` Grade-A vs. `21.8 mΩ` Hold outlier). "
             "Upload your own cycler files or run **Instant Demo** in Tab 1 to calibrate the simulator to your cells."
         )
+    else:
+        st.caption(f"Calibrated from Tab 1 active dataset: **{sim_source_label}**")
 
     sc1, sc2, sc3, sc4 = st.columns(4)
     with sc1:
@@ -1018,27 +1021,32 @@ with tab_sim:
     t_min = sim_res["t_min"]
     v_hist = sim_res["v_hist"]
     o_idx = sim_res["outlier_idx"]
+    first_healthy_idx = next((i for i in range(len(sim_res["cell_names"])) if i != o_idx), 0)
     for idx, cname in enumerate(sim_res["cell_names"]):
         is_out = (o_idx is not None) and (idx == o_idx)
+        show_leg = is_out or (idx == first_healthy_idx)
+        legend_label = cname if is_out else "Grade-A Matched Cells"
         fig_v.add_trace(
             go.Scatter(
                 x=t_min,
                 y=v_hist[:, idx],
                 mode="lines",
-                name=cname if is_out or idx == 0 else None,
-                showlegend=bool(is_out or idx == 0),
+                name=legend_label if show_leg else cname,
+                hovertemplate=f"{cname}: %{{y:.3f}} V<extra></extra>",
+                showlegend=show_leg,
                 line=dict(color="#EF4444" if is_out else "#3B82F6", width=3.0 if is_out else 1.2),
                 opacity=1.0 if is_out else 0.45,
             )
         )
-    fig_v.add_hline(y=2.50, line_dash="dash", line_color="#DC2626", annotation_text="UVP (2.50V)")
-    fig_v.add_hline(y=3.65, line_dash="dash", line_color="#F59E0B", annotation_text="OVP (3.65V)")
+    fig_v.add_hline(y=2.50, line_dash="dash", line_color="#DC2626", annotation_text="UVP (2.50V)", annotation_position="bottom right")
+    fig_v.add_hline(y=3.65, line_dash="dash", line_color="#F59E0B", annotation_text="OVP (3.65V)", annotation_position="top right")
     fig_v.update_layout(
-        title="Per-Cell Voltage Sag & BMS Cutoff (Red = Outlier Cell)",
+        title="Per-Cell Voltage Sag & BMS Cutoff",
         xaxis_title="Time (min)",
         yaxis_title="Cell Voltage (V)",
-        height=380,
-        margin=dict(t=55),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0),
+        height=390,
+        margin=dict(t=75),
     )
     with p_col1:
         st.plotly_chart(fig_v, use_container_width=True)
@@ -1048,24 +1056,28 @@ with tab_sim:
     t_hist = sim_res["t_hist"]
     for idx, cname in enumerate(sim_res["cell_names"]):
         is_out = (o_idx is not None) and (idx == o_idx)
+        show_leg = is_out or (idx == first_healthy_idx)
+        legend_label = cname if is_out else "Grade-A Matched Cells"
         fig_t.add_trace(
             go.Scatter(
                 x=t_min,
                 y=t_hist[:, idx],
                 mode="lines",
-                name=cname if is_out or idx == 0 else None,
-                showlegend=bool(is_out or idx == 0),
+                name=legend_label if show_leg else cname,
+                hovertemplate=f"{cname}: %{{y:.1f}} °C<extra></extra>",
+                showlegend=show_leg,
                 line=dict(color="#EF4444" if is_out else "#10B981", width=3.0 if is_out else 1.2),
                 opacity=1.0 if is_out else 0.45,
             )
         )
-    fig_t.add_hline(y=otp_c, line_dash="dash", line_color="#DC2626", annotation_text=f"BMS OTP ({otp_c}°C)")
+    fig_t.add_hline(y=otp_c, line_dash="dash", line_color="#DC2626", annotation_text=f"BMS OTP ({otp_c}°C)", annotation_position="top right")
     fig_t.update_layout(
-        title="Per-Cell I²R Thermal Rise & Hot-Spot (Red = Outlier Cell)",
+        title="Per-Cell I²R Thermal Rise & Hot-Spot",
         xaxis_title="Time (min)",
         yaxis_title="Cell Temperature (°C)",
-        height=380,
-        margin=dict(t=55),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0),
+        height=390,
+        margin=dict(t=75),
     )
     with p_col2:
         st.plotly_chart(fig_t, use_container_width=True)
@@ -1277,8 +1289,10 @@ with tab_bms:
 
         with st.expander("🧬 View Upstream Cell Genealogy & Lot Root-Cause History"):
             trace = store.trace_pack_root_cause(pack_serial)
-            if trace.get("found") and not trace["lot_cells"].empty:
-                st.caption(f"Showing all cells linked to upstream lot `{trace['pack']['lot_id']}` (ranked by DCIR):")
+            lot_cells = trace.get("lot_cells") if isinstance(trace, dict) else None
+            if isinstance(trace, dict) and trace.get("found") and isinstance(lot_cells, pd.DataFrame) and not lot_cells.empty:
+                lot_label = trace.get("pack", {}).get("lot_id", cell_batch_id)
+                st.caption(f"Showing all cells linked to upstream lot `{lot_label}` (ranked by DCIR):")
                 trace_cols = [
                     c
                     for c in [
@@ -1289,8 +1303,8 @@ with tab_bms:
                         "coulombic_eff_pct",
                         "grade_status",
                     ]
-                    if c in trace["lot_cells"].columns
+                    if c in lot_cells.columns
                 ]
-                st.dataframe(trace["lot_cells"][trace_cols], use_container_width=True, hide_index=True)
+                st.dataframe(lot_cells[trace_cols], use_container_width=True, hide_index=True)
             else:
                 st.info("Ingest cells under the same Lot ID in Tab 1 to see upstream cell-level genealogy linked to this pack.")
