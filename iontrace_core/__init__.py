@@ -15,6 +15,7 @@ from .bms_rs485 import (
 )
 from .genealogy import GenealogyStore
 from .parsers import parse_cycler_file
+from .simulator import simulate_virtual_pack
 
 __all__ = [
     "BMS_VARIANT_PROFILES",
@@ -30,4 +31,5 @@ __all__ = [
     "parse_cycler_file",
     "prepare_plot_df",
     "simulate_rs485_bms_packet",
+    "simulate_virtual_pack",
 ]
