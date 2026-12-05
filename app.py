@@ -28,6 +28,7 @@ from iontrace_core import (
     parse_cycler_file,
     prepare_plot_df,
     simulate_rs485_bms_packet,
+    simulate_virtual_pack,
 )
 from iontrace_core.analytics import resolve_capacity_series
 
@@ -536,12 +537,16 @@ max_dcir_mohm = (
 min_ce_pct = st.sidebar.slider("Min Coulombic Efficiency (%)", 90.0, 100.0, 98.0, 0.5)
 
 # ==============================================================================
-# MAIN WORKSPACE: 2 WORKFLOW TABS
+# MAIN WORKSPACE: 3 WORKFLOW TABS
 # ==============================================================================
 st.title("Universal Battery Ingestion & EOL QA Pipeline")
-st.caption("Drag-and-Drop Multi-Vendor Cycler Grading (Pulse DCIR + OCV Drift + dQ/dV) & Live BMS End-of-Line Verification")
+st.caption("Drag-and-Drop Multi-Vendor Cycler Grading, Virtual Pack Stress Simulation & Live BMS End-of-Line Verification")
 
-tab_cycler, tab_bms = st.tabs(["📊 Cycler & Batch Cell Grading", "🔌 Live BMS EOL Test (RS485 / CAN)"])
+tab_cycler, tab_sim, tab_bms = st.tabs([
+    "📊 Cycler & Batch Cell Grading",
+    "🔥 Virtual Pack & BMS Stress Simulator",
+    "🔌 Live BMS EOL Test (RS485 / CAN)",
+])
 
 # ==============================================================================
 # TAB 1: DRAG-AND-DROP BATCH GRADING + SILENT GENEALOGY SYNC
@@ -580,6 +585,7 @@ with tab_cycler:
                 max_dcir_mohm=max_dcir_mohm,
                 max_ocv_drift_mv_hr=max_ocv_drift_mv_hr,
             )
+            st.session_state["latest_batch_df"] = batch_df
 
             # Persist parsed cells to iontrace_genealogy.db only when batch signature changes
             batch_sync_sig = (
@@ -939,7 +945,133 @@ with tab_cycler:
                         )
 
 # ==============================================================================
-# TAB 2: LIVE BMS EOL TEST + PACK TRACEABILITY & EU BATTERY PASSPORT
+# TAB 2 (MIDDLE): VIRTUAL PACK & BMS STRESS SIMULATOR
+# ==============================================================================
+with tab_sim:
+    st.subheader("🔥 Data-Calibrated Virtual Pack & BMS Stress Simulator")
+    st.caption(
+        "Predict pack-level voltage sag, I²R thermal hot-spots, usable energy, and premature BMS cutoffs "
+        "from your graded cell data — before spending lakhs welding a physical prototype."
+    )
+
+    sim_batch_df = st.session_state.get("latest_batch_df", None)
+    if sim_batch_df is None:
+        st.info(
+            "Using default **LFP 32700 Lot04** cell parameters (`14.4 mΩ` Grade-A vs. `21.8 mΩ` Hold outlier). "
+            "Upload your own cycler files or run **Instant Demo** in Tab 1 to calibrate the simulator to your cells."
+        )
+
+    sc1, sc2, sc3, sc4 = st.columns(4)
+    with sc1:
+        n_series = st.selectbox("Series String (S)", [4, 16, 20, 24], index=1)
+        n_parallel = st.number_input("Parallel Cells (P)", min_value=1, max_value=10, value=1, step=1)
+    with sc2:
+        sim_profile = st.selectbox(
+            "Stress / Drive Profile",
+            [
+                "2W/3W Indian Urban + Hill Climb (Dynamic Pulse)",
+                "Constant 2C Heavy Discharge",
+                "1.5C Fast Charge Stress",
+            ],
+        )
+        cooling_mode = st.selectbox("Thermal Cooling", ["Passive Air (Sealed Enclosure)", "Active Fan Cooling"])
+    with sc3:
+        ambient_temp_c = st.slider("Ambient Temp (°C)", 20, 50, 42, 1)
+        otp_c = st.slider("BMS OTP Cutoff (°C)", 45, 70, 60, 1)
+    with sc4:
+        max_delta_mv = st.slider("BMS Max ΔV Gate (mV)", 50, 300, 150, 10)
+        include_outlier = st.checkbox("⚠️ Include Flagged Outlier Cell in Pack", value=True)
+
+    sim_res = simulate_virtual_pack(
+        batch_df=sim_batch_df,
+        n_series=n_series,
+        n_parallel=int(n_parallel),
+        include_outlier=include_outlier,
+        profile_name=sim_profile,
+        ambient_temp_c=float(ambient_temp_c),
+        cooling_mode=cooling_mode,
+        otp_c=float(otp_c),
+        max_delta_mv=float(max_delta_mv),
+    )
+
+    if sim_res["passed"]:
+        st.success(
+            f"✅ **VIRTUAL PROTOTYPE PASS** — {n_series}S{n_parallel}P pack completed `{sim_profile}` "
+            f"at `{ambient_temp_c}°C` with zero BMS faults (Peak Temp: `{sim_res['peak_temp_c']}°C`, Max ΔV: `{sim_res['max_delta_mv']} mV`)."
+        )
+    else:
+        st.error(
+            f"🛑 **PREMATURE BMS TRIP at {sim_res['trip_time_min']} min** — `{sim_res['trip_cell']}` triggered "
+            f"**{sim_res['trip_reason']}**. Uncheck *Include Flagged Outlier Cell* above to see the matched Grade-A pack recovery."
+        )
+
+    km1, km2, km3, km4 = st.columns(4)
+    km1.metric("Usable Pack Energy", f"{sim_res['usable_wh']:,.1f} Wh", f"{sim_res['usable_pct']:.1f}% of {sim_res['nominal_wh']:,.0f} Wh", delta_color="off")
+    km2.metric("Peak Cell Temp", f"{sim_res['peak_temp_c']:.1f} °C", f"Hot-Spot ΔT: +{sim_res['hotspot_delta_c']:.1f} °C", delta_color="off")
+    km3.metric("Max Cell Imbalance", f"{sim_res['max_delta_mv']:.1f} mV", f"Gate ≤ {max_delta_mv} mV", delta_color="off")
+    km4.metric("Run Duration to Cutoff", f"{sim_res['trip_time_min']:.1f} min", sim_res["outlier_label"][:22], delta_color="off")
+
+    p_col1, p_col2 = st.columns(2)
+
+    # Plot 1: Per-cell Voltage Sag & BMS Cutoff Trajectory
+    fig_v = go.Figure()
+    t_min = sim_res["t_min"]
+    v_hist = sim_res["v_hist"]
+    o_idx = sim_res["outlier_idx"]
+    for idx, cname in enumerate(sim_res["cell_names"]):
+        is_out = (o_idx is not None) and (idx == o_idx)
+        fig_v.add_trace(
+            go.Scatter(
+                x=t_min,
+                y=v_hist[:, idx],
+                mode="lines",
+                name=cname if is_out or idx == 0 else None,
+                showlegend=bool(is_out or idx == 0),
+                line=dict(color="#EF4444" if is_out else "#3B82F6", width=3.0 if is_out else 1.2),
+                opacity=1.0 if is_out else 0.45,
+            )
+        )
+    fig_v.add_hline(y=2.50, line_dash="dash", line_color="#DC2626", annotation_text="UVP (2.50V)")
+    fig_v.add_hline(y=3.65, line_dash="dash", line_color="#F59E0B", annotation_text="OVP (3.65V)")
+    fig_v.update_layout(
+        title="Per-Cell Voltage Sag & BMS Cutoff (Red = Outlier Cell)",
+        xaxis_title="Time (min)",
+        yaxis_title="Cell Voltage (V)",
+        height=380,
+        margin=dict(t=55),
+    )
+    with p_col1:
+        st.plotly_chart(fig_v, use_container_width=True)
+
+    # Plot 2: Per-cell Thermal Rise & Hot-Spot Trajectory
+    fig_t = go.Figure()
+    t_hist = sim_res["t_hist"]
+    for idx, cname in enumerate(sim_res["cell_names"]):
+        is_out = (o_idx is not None) and (idx == o_idx)
+        fig_t.add_trace(
+            go.Scatter(
+                x=t_min,
+                y=t_hist[:, idx],
+                mode="lines",
+                name=cname if is_out or idx == 0 else None,
+                showlegend=bool(is_out or idx == 0),
+                line=dict(color="#EF4444" if is_out else "#10B981", width=3.0 if is_out else 1.2),
+                opacity=1.0 if is_out else 0.45,
+            )
+        )
+    fig_t.add_hline(y=otp_c, line_dash="dash", line_color="#DC2626", annotation_text=f"BMS OTP ({otp_c}°C)")
+    fig_t.update_layout(
+        title="Per-Cell I²R Thermal Rise & Hot-Spot (Red = Outlier Cell)",
+        xaxis_title="Time (min)",
+        yaxis_title="Cell Temperature (°C)",
+        height=380,
+        margin=dict(t=55),
+    )
+    with p_col2:
+        st.plotly_chart(fig_t, use_container_width=True)
+
+# ==============================================================================
+# TAB 3: LIVE BMS EOL TEST + PACK TRACEABILITY & EU BATTERY PASSPORT
 # ==============================================================================
 with tab_bms:
     st.subheader("End-of-Line (EOL) BMS Frame Decoder & Pack Traceability")
