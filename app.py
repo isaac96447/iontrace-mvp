@@ -563,7 +563,7 @@ with tab_cycler:
         st.session_state.pop("latest_batch_df", None)
         st.session_state.pop("latest_batch_source", None)
         st.info(
-            "👋 **Welcome to Iontrace.** Drag & drop **one or multiple** raw cycler files (`.nda`, `.mpr`, `.csv`, `.xlsx`) on the left sidebar—or switch to **Instant Demo**—to run Multi-Cell Batch Grading (Pulse $R_{1\\text{s}}/R_{10\\text{s}}$ DCIR + OCV Self-Discharge) and Smoothed $dQ/dV$ phase analysis."
+            r"👋 **Welcome to Iontrace.** Drag & drop **one or multiple** raw cycler files (`.nda`, `.mpr`, `.csv`, `.xlsx`) on the left sidebar—or switch to **Instant Demo**—to run Multi-Cell Batch Grading (Pulse $R_{1\text{s}}/R_{10\text{s}}$ DCIR + OCV Self-Discharge) and Smoothed $dQ/dV$ phase analysis."
         )
         col1, col2, col3 = st.columns(3)
         col1.metric("Pipeline Status", "Ready", "Pulse DCIR + OCV Drift Active", delta_color="off")
@@ -1085,11 +1085,16 @@ with tab_sim:
 
     with st.expander("📐 Physics Model Parameters & Governing Equations (Expert View)"):
         st.markdown(
-            f"""
-            * **Electrical ECM:** $V_i(t) = \\text{{OCV}}(\\text{{SOC}}_i) - I_{\\text{{cell}}}(t) \\cdot R_{{\\text{{eff}},i}}(T_i)$ with mild thermal resistance coupling ($-0.4\\%/\\text{{K}}$ around $25^\\circ\\text{{C}}$).
-            * **Lumped Thermal Balance:** $C_{{\\text{{th}}}} \\frac{{dT_i}}{{dt}} = I_{{\\text{{cell}}}}^2 R_{{\\text{{eff}},i}} - hA_i (T_i - T_{{\\text{{amb}}}})$, with center-cell thermal trapping ($-18\\%$ convective rejection at module center).
-            * **Calibrated Inputs:** Grade-A Cell = `{sim_res['healthy_cap_mah']:.1f} mAh` / `{sim_res['healthy_dcir_mohm']:.2f} mΩ` | Outlier Cell = `{sim_res['outlier_cap_mah']:.1f} mAh` / `{sim_res['outlier_dcir_mohm']:.2f} mΩ` | Thermal Mass $C_{{\\text{{th}}}}$ = `{sim_res['thermal_mass_j_k']:.1f} J/K` | Cooling $hA$ = `{sim_res['ha_w_k']:.3f} W/K`.
+            r"""
+            * **Electrical ECM:** $V_i(t) = \text{OCV}(\text{SOC}_i) - I_{\text{cell}}(t) \cdot R_{\text{eff},i}(T_i)$ with mild thermal resistance coupling ($-0.4\%/\text{K}$ around $25^\circ\text{C}$).
+            * **Lumped Thermal Balance:** $C_{\text{th}} \frac{dT_i}{dt} = I_{\text{cell}}^2 R_{\text{eff},i} - hA_i (T_i - T_{\text{amb}})$, with center-cell thermal trapping ($-18\%$ convective rejection at module center).
             """
+        )
+        st.markdown(
+            f"* **Calibrated Inputs:** Grade-A Cell = `{sim_res['healthy_cap_mah']:.1f} mAh` / "
+            f"`{sim_res['healthy_dcir_mohm']:.2f} mΩ` | Outlier Cell = `{sim_res['outlier_cap_mah']:.1f} mAh` / "
+            f"`{sim_res['outlier_dcir_mohm']:.2f} mΩ` | Thermal Mass = `{sim_res['thermal_mass_j_k']:.1f} J/K` | "
+            f"Cooling hA = `{sim_res['ha_w_k']:.3f} W/K`."
         )
 
 # ==============================================================================
