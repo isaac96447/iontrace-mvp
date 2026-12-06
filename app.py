@@ -9,6 +9,7 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
+import streamlit.components.v1 as components
 
 try:
     from fpdf import FPDF
@@ -32,6 +33,7 @@ from iontrace_core import (
     simulate_virtual_pack,
 )
 from iontrace_core.analytics import resolve_capacity_series
+from iontrace_core.simulator import build_pack_canvas_html
 
 try:
     from iontrace_core.parsers import strip_timezones
@@ -602,7 +604,6 @@ with tab_cycler:
                 else f"{len(parsed_items)} uploaded file(s) ({lot_tag})"
             )
 
-            # Persist parsed cells to iontrace_genealogy.db only when batch signature changes
             batch_sync_sig = (
                 lot_tag,
                 cycler_type,
@@ -636,7 +637,6 @@ with tab_cycler:
             if len(parsed_items) > 1:
                 st.subheader(f"📊 Batch Cell-Grading Comparison ({len(batch_df)} Cells — `{lot_tag}`)")
 
-                # Mixed-format / mixed-capacity guard
                 cap_series = pd.to_numeric(batch_df["Discharge Capacity (mAh)"], errors="coerce").dropna()
                 pos_caps = cap_series[cap_series > 0]
                 mixed_schemas = batch_df["Hardware Schema"].nunique() > 1
@@ -666,7 +666,6 @@ with tab_cycler:
                     delta_color="off",
                 )
 
-                # Zero-scroll compact grading table
                 display_cols = [
                     "Cell / File ID",
                     "Discharge Capacity (mAh)",
@@ -913,7 +912,6 @@ with tab_cycler:
                 else:
                     st.warning("No numeric Voltage / Capacity data points found in this file.")
 
-            # On-demand persistent export for large files (>50,000 rows)
             export_key = (active_sha, cycler_type)
             exports_ready = (len(df) <= 50_000) or (st.session_state.get("large_export_ready_key") == export_key)
 
@@ -945,13 +943,13 @@ with tab_cycler:
                     )
 
 # ==============================================================================
-# TAB 2 (MIDDLE): VIRTUAL PACK & BMS STRESS SIMULATOR
+# TAB 2 (MIDDLE): LIVE 60FPS VIRTUAL PACK & BMS STRESS SIMULATOR
 # ==============================================================================
 with tab_sim:
     st.subheader("🔥 Data-Calibrated Virtual Pack & BMS Stress Simulator")
     st.caption(
-        "Predict pack-level voltage sag, I²R thermal hot-spots, usable energy, and premature BMS cutoffs "
-        "from your graded cell data — before spending lakhs welding a physical prototype."
+        "Watch real-time current flow, I²R heat-flux vectors, voltage sag, and BMS contactor trips "
+        "calibrated directly from your graded cell data — before spending lakhs welding a physical prototype."
     )
 
     sim_batch_df = st.session_state.get("latest_batch_df", None)
@@ -1014,9 +1012,13 @@ with tab_sim:
     km3.metric("Max Cell Imbalance", f"{sim_res['max_delta_mv']:.1f} mV", f"Gate ≤ {max_delta_mv} mV", delta_color="off")
     km4.metric("Run Duration to Cutoff", f"{sim_res['trip_time_min']:.1f} min", sim_res["outlier_label"][:22], delta_color="off")
 
+    # Hero 60fps HTML5 Physics Canvas
+    canvas_html, canvas_height = build_pack_canvas_html(sim_res)
+    components.html(canvas_html, height=canvas_height, scrolling=False)
+
+    # Detailed Engineering Trajectories Below
     p_col1, p_col2 = st.columns(2)
 
-    # Plot 1: Per-cell Voltage Sag & BMS Cutoff Trajectory
     fig_v = go.Figure()
     t_min = sim_res["t_min"]
     v_hist = sim_res["v_hist"]
@@ -1051,7 +1053,6 @@ with tab_sim:
     with p_col1:
         st.plotly_chart(fig_v, use_container_width=True)
 
-    # Plot 2: Per-cell Thermal Rise & Hot-Spot Trajectory
     fig_t = go.Figure()
     t_hist = sim_res["t_hist"]
     for idx, cname in enumerate(sim_res["cell_names"]):
@@ -1081,6 +1082,15 @@ with tab_sim:
     )
     with p_col2:
         st.plotly_chart(fig_t, use_container_width=True)
+
+    with st.expander("📐 Physics Model Parameters & Governing Equations (Expert View)"):
+        st.markdown(
+            f"""
+            * **Electrical ECM:** $V_i(t) = \\text{{OCV}}(\\text{{SOC}}_i) - I_{\\text{{cell}}}(t) \\cdot R_{{\\text{{eff}},i}}(T_i)$ with mild thermal resistance coupling ($-0.4\\%/\\text{{K}}$ around $25^\\circ\\text{{C}}$).
+            * **Lumped Thermal Balance:** $C_{{\\text{{th}}}} \\frac{{dT_i}}{{dt}} = I_{{\\text{{cell}}}}^2 R_{{\\text{{eff}},i}} - hA_i (T_i - T_{{\\text{{amb}}}})$, with center-cell thermal trapping ($-18\\%$ convective rejection at module center).
+            * **Calibrated Inputs:** Grade-A Cell = `{sim_res['healthy_cap_mah']:.1f} mAh` / `{sim_res['healthy_dcir_mohm']:.2f} mΩ` | Outlier Cell = `{sim_res['outlier_cap_mah']:.1f} mAh` / `{sim_res['outlier_dcir_mohm']:.2f} mΩ` | Thermal Mass $C_{{\\text{{th}}}}$ = `{sim_res['thermal_mass_j_k']:.1f} J/K` | Cooling $hA$ = `{sim_res['ha_w_k']:.3f} W/K`.
+            """
+        )
 
 # ==============================================================================
 # TAB 3: LIVE BMS EOL TEST + PACK TRACEABILITY & EU BATTERY PASSPORT
