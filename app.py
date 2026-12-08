@@ -21,11 +21,14 @@ from iontrace_core import (
     BMS_VARIANT_PROFILES,
     GenealogyStore,
     build_batch_grading_table,
+    build_bms_calibration_payload,
+    build_pack_canvas_html,
     compute_dqdv_curve,
     compute_pulse_metrics,
     compute_qa_analytics,
     decode_bms_capture,
     detect_columns,
+    evaluate_eol_thermal_gate,
     generate_demo_lfp_batch,
     list_available_com_ports,
     parse_cycler_file,
@@ -35,7 +38,6 @@ from iontrace_core import (
     simulate_virtual_pack,
 )
 from iontrace_core.analytics import resolve_capacity_series
-from iontrace_core.simulator import build_pack_canvas_html
 
 try:
     from iontrace_core.parsers import strip_timezones
@@ -138,6 +140,8 @@ def _pdf_safe(text: str) -> str:
         .replace("±", "+/-")
         .replace("≥", ">=")
         .replace("≤", "<=")
+        .replace("Δ", "Delta ")
+        .replace("°", " ")
         .replace("—", "-")
         .replace("–", "-")
         .replace("•", "*")
@@ -415,6 +419,7 @@ def generate_eol_bms_pdf(
     raw_hex: str,
     uv_v: float = 2.80,
     ov_v: float = 3.65,
+    thermal_gate: dict | None = None,
 ) -> bytes:
     if not HAS_FPDF:
         raise ImportError("fpdf2 is not installed.")
@@ -428,7 +433,7 @@ def generate_eol_bms_pdf(
     pdf.set_text_color(255, 255, 255)
     pdf.set_font("Helvetica", "B", 13.5)
     pdf.set_xy(12, 8)
-    pdf.cell(186, 8, "END-OF-LINE (EOL) BMS TEST & TRACEABILITY CERTIFICATE", ln=True)
+    pdf.cell(186, 8, "END-OF-LINE (EOL) BMS & THERMAL AUDIT CERTIFICATE", ln=True)
     pdf.set_font("Helvetica", "", 9)
     pdf.set_text_color(148, 163, 184)
     pdf.cell(186, 6, _pdf_safe(f"Pack Serial: {pack_serial}   |   BMS Variant: {bms_variant}"), ln=True)
@@ -446,17 +451,54 @@ def generate_eol_bms_pdf(
 
     pdf.ln(3)
     status_upper = str(decoded.get("status", "")).upper()
-    is_pass = ("PASS" in status_upper) and ("FAIL" not in status_upper)
-    if is_pass:
+    bms_pass = ("PASS" in status_upper) and ("FAIL" not in status_upper)
+    gate_pass = True if thermal_gate is None else bool(thermal_gate.get("passed", False))
+    combined_pass = bms_pass and gate_pass
+
+    if combined_pass:
         pdf.set_fill_color(209, 250, 229)
         pdf.set_text_color(6, 95, 70)
     else:
         pdf.set_fill_color(254, 226, 226)
         pdf.set_text_color(153, 27, 27)
     pdf.set_font("Helvetica", "B", 10)
-    pdf.cell(186, 8.5, _pdf_safe(f"  EOL RESULT: {decoded['status']}"), border=1, ln=True, fill=True)
+    pdf.cell(186, 8.5, _pdf_safe(f"  BMS EOL RESULT: {decoded['status']}"), border=1, ln=True, fill=True)
 
-    pdf.ln(5)
+    if thermal_gate is not None:
+        pdf.ln(3)
+        pdf.set_text_color(15, 23, 42)
+        pdf.set_font("Helvetica", "B", 9)
+        pdf.cell(186, 6, "Module 2: Line-Integrated Thermal Quality Gate (Predicted ROM vs. Measured Bench):", ln=True)
+        pdf.set_font("Helvetica", "", 8.5)
+        pdf.set_fill_color(248, 250, 252)
+        pdf.cell(
+            93,
+            6.5,
+            _pdf_safe(
+                f" ROM Pred T: {thermal_gate['pred_temp_c']:.1f} C | Meas T: {thermal_gate['meas_temp_c']:.1f} C "
+                f"(Delta {thermal_gate['temp_residual_c']:+.1f} C)"
+            ),
+            border=1,
+            fill=True,
+        )
+        pdf.cell(
+            93,
+            6.5,
+            _pdf_safe(
+                f" ROM Pred dV: {thermal_gate['pred_delta_mv']:.1f} mV | Meas dV: {thermal_gate['meas_delta_mv']:.1f} mV"
+            ),
+            border=1,
+            ln=True,
+            fill=True,
+        )
+        pdf.set_font("Helvetica", "B", 8.5)
+        if gate_pass:
+            pdf.set_text_color(6, 95, 70)
+        else:
+            pdf.set_text_color(153, 27, 27)
+        pdf.multi_cell(186, 5.5, _pdf_safe(f" Thermal Gate: {thermal_gate['verdict']} - {thermal_gate['diagnosis']}"), border=1)
+
+    pdf.ln(4)
     pdf.set_text_color(15, 23, 42)
     pdf.set_font("Helvetica", "B", 9)
     pdf.cell(186, 6, _pdf_safe(f"Captured Frame Telemetry ({decoded.get('protocol', 'RS485')}):"), ln=True)
@@ -481,7 +523,7 @@ def generate_eol_bms_pdf(
     if len(cell_voltages) % 4 != 0:
         pdf.ln()
 
-    pdf.ln(10)
+    pdf.ln(9)
     pdf.set_text_color(15, 23, 42)
     pdf.set_font("Helvetica", "B", 9)
     pdf.cell(93, 6, "EOL Line Operator: ______________________")
@@ -546,15 +588,15 @@ max_dcir_mohm = (
 min_ce_pct = st.sidebar.slider("Min Coulombic Efficiency (%)", 90.0, 100.0, 98.0, 0.5)
 
 # ==============================================================================
-# MAIN WORKSPACE: 3 WORKFLOW TABS
+# MAIN WORKSPACE: 3 INTEGRATED MODULES
 # ==============================================================================
 st.title("Universal Battery Ingestion & EOL QA Pipeline")
-st.caption("Drag-and-Drop Multi-Vendor Cycler Grading, Virtual Pack Stress Simulation & Live BMS End-of-Line Verification")
+st.caption("Incoming Cycler Grading • Module 1 Thermal Digital Twin & BMS Calibration • Module 2 Line-Integrated EOL Gate")
 
 tab_cycler, tab_sim, tab_bms = st.tabs([
     "📊 Cycler & Batch Cell Grading",
-    "🔥 Virtual Pack & BMS Stress Simulator",
-    "🔌 Live BMS EOL Test (RS485 / CAN)",
+    "🔥 Module 1 & 3: Thermal Digital Twin & BMS Calibration",
+    "🔌 Module 2: Live BMS EOL & Thermal Quality Gate",
 ])
 
 # ==============================================================================
@@ -565,7 +607,10 @@ with tab_cycler:
         st.session_state.pop("latest_batch_df", None)
         st.session_state.pop("latest_batch_source", None)
         st.info(
-            r"👋 **Welcome to Iontrace.** Drag & drop **one or multiple** raw cycler files (`.nda`, `.mpr`, `.csv`, `.xlsx`) on the left sidebar—or switch to **Instant Demo**—to run Multi-Cell Batch Grading (Pulse $R_{1\text{s}}/R_{10\text{s}}$ DCIR + OCV Self-Discharge) and Smoothed $dQ/dV$ phase analysis."
+            r"👋 **Welcome to Iontrace.** Drag & drop **one or multiple** raw cycler files "
+            r"(`.nda`, `.mpr`, `.csv`, `.xlsx`) on the left sidebar—or switch to **Instant Demo**—"
+            r"to run Multi-Cell Batch Grading (Pulse $R_{1\text{s}}/R_{10\text{s}}$ DCIR + OCV Self-Discharge) "
+            r"and Smoothed $dQ/dV$ phase analysis."
         )
         col1, col2, col3 = st.columns(3)
         col1.metric("Pipeline Status", "Ready", "Pulse DCIR + OCV Drift Active", delta_color="off")
@@ -647,7 +692,8 @@ with tab_cycler:
                 if mixed_schemas or huge_cap_spread or has_zero_cap:
                     st.warning(
                         "⚠️ **Mixed cell capacities or test formats detected across uploaded files.** "
-                        "Batch-relative deviations (`Cap Dev %` and `DCIR Dev %`) are most meaningful when comparing cells from the same lot and test protocol."
+                        "Batch-relative deviations (`Cap Dev %` and `DCIR Dev %`) are most meaningful "
+                        "when comparing cells from the same lot and test protocol."
                     )
 
                 matched_count = int((batch_df["Auto-Grade"] == "Grade A - Matched").sum())
@@ -945,13 +991,13 @@ with tab_cycler:
                     )
 
 # ==============================================================================
-# TAB 2 (MIDDLE): LIVE 60FPS VIRTUAL PACK & BMS STRESS SIMULATOR
+# TAB 2: MODULE 1 (THERMAL DIGITAL TWIN ROM) + MODULE 3 LITE (BMS CALIBRATION)
 # ==============================================================================
 with tab_sim:
-    st.subheader("🔥 Data-Calibrated Virtual Pack & BMS Stress Simulator")
+    st.subheader("🔥 Module 1: 1D Electro-Thermal Digital Twin (Data-Calibrated ROM)")
     st.caption(
-        "Watch real-time current flow, I²R heat-flux vectors, voltage sag, and BMS contactor trips "
-        "calibrated directly from your graded cell data — before spending lakhs welding a physical prototype."
+        "Calibrated directly from Tab 1 raw cycler files (Capacity + R10s DCIR — zero CAD/CFD required on day one). "
+        "Predicts per-cell temperature, voltage sag, and generates validated BMS derating tables for Module 2 & 3."
     )
 
     sim_batch_df = st.session_state.get("latest_batch_df", None)
@@ -959,10 +1005,10 @@ with tab_sim:
     if sim_batch_df is None:
         st.info(
             "Using default **LFP 32700 Lot04** cell parameters (`14.4 mΩ` Grade-A vs. `21.8 mΩ` Hold outlier). "
-            "Upload your own cycler files or run **Instant Demo** in Tab 1 to calibrate the simulator to your cells."
+            "Upload your own cycler files or run **Instant Demo** in Tab 1 to calibrate Module 1 to your cells."
         )
     else:
-        st.caption(f"Calibrated from Tab 1 active dataset: **{sim_source_label}**")
+        st.caption(f"Module 1 ROM calibrated from Tab 1 active dataset: **{sim_source_label}**")
 
     sc1, sc2, sc3, sc4 = st.columns(4)
     with sc1:
@@ -996,18 +1042,29 @@ with tab_sim:
         otp_c=float(otp_c),
         max_delta_mv=float(max_delta_mv),
     )
-    st.session_state["latest_sim_summary"] = {
+
+    # Publish Module 1 ROM parameters to session state for Module 2 (Tab 3 Thermal Quality Gate)
+    st.session_state["latest_module1_rom"] = {
         "n_series": n_series,
-        "passed": sim_res["passed"],
+        "n_parallel": int(n_parallel),
+        "healthy_cap_mah": sim_res["healthy_cap_mah"],
+        "healthy_dcir_mohm": sim_res["healthy_dcir_mohm"],
+        "outlier_dcir_mohm": sim_res["outlier_dcir_mohm"],
+        "thermal_mass_j_k": sim_res["thermal_mass_j_k"],
+        "ha_w_k": sim_res["ha_w_k"],
+        "cooling_mode": cooling_mode,
+        "otp_c": float(otp_c),
         "max_delta_mv": sim_res["max_delta_mv"],
-        "peak_temp_c": sim_res["peak_temp_c"],
-        "include_outlier": include_outlier,
+        "passed": sim_res["passed"],
+        "rom_cycle_ms": sim_res["rom_cycle_ms"],
+        "source_label": sim_source_label or "Default LFP 32700 Lot04",
     }
 
     if sim_res["passed"]:
         st.success(
-            f"✅ **VIRTUAL PROTOTYPE PASS** — {n_series}S{n_parallel}P pack completed `{sim_profile}` "
-            f"at `{ambient_temp_c}°C` with zero BMS faults (Peak Temp: `{sim_res['peak_temp_c']}°C`, Max ΔV: `{sim_res['max_delta_mv']} mV`)."
+            f"✅ **MODULE 1 VIRTUAL PASS** — {n_series}S{n_parallel}P pack completed `{sim_profile}` "
+            f"at `{ambient_temp_c}°C` in `{sim_res['rom_cycle_ms']:.1f} ms` ROM cycle "
+            f"(Peak Temp: `{sim_res['peak_temp_c']}°C`, Max ΔV: `{sim_res['max_delta_mv']} mV`)."
         )
     else:
         st.error(
@@ -1019,7 +1076,7 @@ with tab_sim:
     km1.metric("Usable Pack Energy", f"{sim_res['usable_wh']:,.1f} Wh", f"{sim_res['usable_pct']:.1f}% of {sim_res['nominal_wh']:,.0f} Wh", delta_color="off")
     km2.metric("Peak Cell Temp", f"{sim_res['peak_temp_c']:.1f} °C", f"Hot-Spot ΔT: +{sim_res['hotspot_delta_c']:.1f} °C", delta_color="off")
     km3.metric("Max Cell Imbalance", f"{sim_res['max_delta_mv']:.1f} mV", f"Gate ≤ {max_delta_mv} mV", delta_color="off")
-    km4.metric("Run Duration to Cutoff", f"{sim_res['trip_time_min']:.1f} min", sim_res["outlier_label"][:22], delta_color="off")
+    km4.metric("ROM Solve Cycle", f"{sim_res['rom_cycle_ms']:.1f} ms", "Target < 100 ms (MES Ready)", delta_color="off")
 
     canvas_html, canvas_height = build_pack_canvas_html(sim_res)
     components.html(canvas_html, height=canvas_height, scrolling=False)
@@ -1090,11 +1147,84 @@ with tab_sim:
     with p_col2:
         st.plotly_chart(fig_t, use_container_width=True)
 
-    with st.expander("📐 Physics Model Parameters & Governing Equations (Expert View)"):
+    # --- MODULE 3 LITE: BMS THERMAL DERATING CURVE & CALIBRATION EXPORT ---
+    st.markdown("---")
+    st.subheader("🎛️ Module 3 (Lite): BMS Thermal Derating Curve & Calibration Sheet Export")
+    st.caption(
+        "Generated directly from the Module 1 ROM: export verified UVP/OVP/OTP limits and temperature-vs-current "
+        "derating lookup tables for Daly/JBD/CAN BMS parameter review."
+    )
+
+    derating_df = sim_res["derating_df"]
+    d_col1, d_col2 = st.columns([1.25, 1.0])
+    with d_col1:
+        fig_derate = go.Figure()
+        fig_derate.add_trace(
+            go.Scatter(
+                x=derating_df["Cell Temp (°C)"],
+                y=derating_df["Max Discharge (A)"],
+                mode="lines+markers",
+                name="Max Discharge (A)",
+                line=dict(color="#3B82F6", width=3),
+            )
+        )
+        fig_derate.add_trace(
+            go.Scatter(
+                x=derating_df["Cell Temp (°C)"],
+                y=derating_df["Max Charge (A)"],
+                mode="lines+markers",
+                name="Max Charge (A)",
+                line=dict(color="#10B981", width=2.5, dash="dash"),
+            )
+        )
+        fig_derate.add_vline(x=otp_c, line_dash="dot", line_color="#EF4444", annotation_text=f"OTP {otp_c}°C")
+        fig_derate.update_layout(
+            title=f"Validated BMS Thermal Derating Profile ({n_series}S{n_parallel}P)",
+            xaxis_title="Cell Temperature (°C)",
+            yaxis_title="Allowed Pack Current (A)",
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0),
+            height=330,
+            margin=dict(t=65),
+        )
+        st.plotly_chart(fig_derate, use_container_width=True)
+    with d_col2:
+        st.dataframe(derating_df, use_container_width=True, hide_index=True, height=315)
+
+    cal_payload = build_bms_calibration_payload(
+        sim_res=sim_res,
+        derating_df=derating_df,
+        client_header=client_header,
+        chemistry_label=chemistry_label,
+        lot_tag=lot_tag,
+    )
+    cal_slug = _safe_filename(f"{lot_tag}_{n_series}S{n_parallel}P", fallback="Pack")
+    cal_json_bytes = json.dumps(cal_payload, indent=2).encode("utf-8")
+    cal_csv_bytes = derating_df.to_csv(index=False).encode("utf-8")
+
+    cal_b1, cal_b2 = st.columns(2)
+    with cal_b1:
+        st.download_button(
+            label="📥 Export BMS Calibration Parameter Sheet (.json)",
+            data=cal_json_bytes,
+            file_name=f"BMS_Calibration_{cal_slug}.json",
+            mime="application/json",
+            use_container_width=True,
+        )
+    with cal_b2:
+        st.download_button(
+            label="📊 Export Thermal Derating Lookup Table (.csv)",
+            data=cal_csv_bytes,
+            file_name=f"BMS_Derating_Table_{cal_slug}.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+
+    with st.expander("📐 Module 1 Physics Equations & Future Enterprise FMU Bridge (Expert View)"):
         st.markdown(
             r"""
             * **Electrical ECM:** $V_i(t) = \text{OCV}(\text{SOC}_i) - I_{\text{cell}}(t) \cdot R_{\text{eff},i}(T_i)$ with mild thermal resistance coupling ($-0.4\%/\text{K}$ around $25^\circ\text{C}$).
             * **Lumped Thermal Balance:** $C_{\text{th}} \frac{dT_i}{dt} = I_{\text{cell}}^2 R_{\text{eff},i} - hA_i (T_i - T_{\text{amb}})$, with center-cell thermal trapping ($-18\%$ convective rejection at module center).
+            * **Enterprise Upgrade Path (FMI / FMU):** Designed so high-fidelity 3D CFD/thermal ROMs exported from ANSYS Twin Builder or COMSOL (`.fmu`) can drop into the exact same `< 100 ms` interface for liquid-cooled 4W/bus packs.
             """
         )
         st.markdown(
@@ -1105,13 +1235,13 @@ with tab_sim:
         )
 
 # ==============================================================================
-# TAB 3: LIVE BMS EOL TEST (DALY RS485, JBD RS485, DALY CAN 2.0B, MODBUS)
+# TAB 3: MODULE 2 — LIVE BMS EOL DECODER + THERMAL QUALITY GATE
 # ==============================================================================
 with tab_bms:
-    st.subheader("🔌 Multi-Protocol BMS EOL Decoder (Daly RS485 / JBD RS485 / CAN 2.0B)")
+    st.subheader("🔌 Module 2: Live BMS EOL Decoder & Thermal Quality Gate")
     st.caption(
-        "Decode real hardware frames from Daly (0xA5), JBD/Jiabaida (0xDD), Daly CAN 2.0B (29-bit), "
-        "or Modbus RTU BMS units, verify checksums, and issue traceable EOL QA certificates."
+        "Decode real hardware frames from Daly (0xA5), JBD/Jiabaida (0xDD), Daly CAN 2.0B (29-bit), or Modbus RTU BMS units, "
+        "compare measured NTC temperature & ΔV against the Module 1 ROM, and issue traceable EOL audit certificates."
     )
 
     detected_ports = list_available_com_ports()
@@ -1137,20 +1267,309 @@ with tab_bms:
     with col_c:
         port_mode = st.selectbox("Capture Source / COM Port", port_options)
         if port_mode.startswith("Simulator"):
-            inject_fault = st.checkbox("Simulate Cell 12 UVP & Imbalance Fault", value=False)
+            inject_fault = st.checkbox("Simulate Cell 12 UVP & Thermal/Imbalance Fault", value=False)
         else:
             inject_fault = False
             st.caption(f"Protocol: `{variant_cfg['protocol']}` @ `{variant_cfg['baudrate']} bps`")
 
+    # Module 2 EOL Thermal Quality Gate settings
+    tg1, tg2, tg3 = st.columns(3)
+    with tg1:
+        bench_ambient_c = st.number_input("EOL Bench Ambient Temp (°C)", min_value=15.0, max_value=45.0, value=30.0, step=1.0)
+    with tg2:
+        bench_load_min = st.number_input("EOL Load Pulse Duration (min)", min_value=1.0, max_value=60.0, value=10.0, step=1.0)
+    with tg3:
+        delta_t_tol_c = st.number_input("Thermal Gate Tolerance (±°C)", min_value=1.0, max_value=15.0, value=4.0, step=0.5)
+
     pasted_payload_text = ""
     if port_mode == "Paste Raw Hex / CAN Dump":
         sample_hint = (
-            "18904001#020D00007503034D\n18924001#4701460100000000\n18954001#010CD00CD20CCE00"
+            "18904001#020D00007503034D\n"
+            "18924001#4701460100000000\n"
+            "18954001#010CD00CD20CCE00"
             if variant_cfg["protocol"] == "daly_can"
             else "A5 01 90 08 02 0D 00 00 75 03 03 4D 0A ..."
         )
         pasted_payload_text = st.text_area(
-         "Paste RS485 hex bytes or CAN 2.0B log lines:",
-         height=110,
-         placeholder=sample_hint,
-     )
+            "Paste RS485 hex bytes or CAN 2.0B log lines:",
+            height=110,
+            placeholder=sample_hint,
+        )
+
+    btn_c1, btn_c2 = st.columns([3, 1])
+    with btn_c1:
+        capture_clicked = st.button("⚡ Capture, Decode & Run Thermal Quality Gate", use_container_width=True)
+    with btn_c2:
+        if st.button("🔄 Rescan COM Ports", use_container_width=True):
+            st.rerun()
+
+    current_bms_cfg_sig = (bms_variant, port_mode, inject_fault, pasted_payload_text.strip())
+    serial_error = None
+
+    if (
+        "bms_raw_payload" not in st.session_state
+        or st.session_state.get("bms_cfg_sig") != current_bms_cfg_sig
+        or capture_clicked
+    ):
+        if port_mode in port_device_map:
+            target_dev = port_device_map[port_mode]
+            try:
+                raw_payload, raw_display = poll_live_bms_port(target_dev, variant_cfg)
+                st.session_state["bms_raw_payload"] = raw_payload
+                st.session_state["bms_raw_display"] = raw_display
+                st.session_state["bms_cfg_sig"] = current_bms_cfg_sig
+            except Exception as exc:
+                serial_error = (
+                    f"Could not read live BMS on `{target_dev}` ({exc}). "
+                    "Verify your USB-to-RS485 driver locally on Windows, or switch to **Simulator** / **Paste Raw Hex / CAN Dump**."
+                )
+        elif port_mode == "Paste Raw Hex / CAN Dump":
+            if pasted_payload_text.strip():
+                st.session_state["bms_raw_payload"] = pasted_payload_text.strip()
+                st.session_state["bms_raw_display"] = pasted_payload_text.strip()
+                st.session_state["bms_cfg_sig"] = current_bms_cfg_sig
+            else:
+                serial_error = "Paste a raw RS485 hex frame or CAN 2.0B capture above, or switch to **Simulator** to inspect authentic protocol frames."
+        else:
+            raw_payload, raw_display = simulate_bms_capture(variant_cfg, inject_fault=inject_fault)
+            st.session_state["bms_raw_payload"] = raw_payload
+            st.session_state["bms_raw_display"] = raw_display
+            st.session_state["bms_cfg_sig"] = current_bms_cfg_sig
+
+    if serial_error:
+        st.info(f"🔌 {serial_error}")
+
+    if "bms_raw_payload" in st.session_state and not serial_error:
+        raw_payload = st.session_state["bms_raw_payload"]
+        raw_display_str = st.session_state["bms_raw_display"]
+        decoded = decode_bms_capture(raw_payload, variant_cfg)
+
+        # Execute Module 2 Line-Integrated Thermal Quality Gate using Module 1 ROM
+        rom_cfg = st.session_state.get(
+            "latest_module1_rom",
+            {
+                "n_series": variant_cfg["num_cells"],
+                "n_parallel": 1,
+                "healthy_dcir_mohm": 14.4,
+                "thermal_mass_j_k": 145.0,
+                "ha_w_k": 0.14,
+                "source_label": "Default LFP 32700 Lot04",
+            },
+        )
+        thermal_gate = evaluate_eol_thermal_gate(
+            rom_cfg=rom_cfg,
+            measured_temp_c=decoded["temp_c"],
+            measured_current_a=decoded.get("current_a", 0.0),
+            measured_delta_mv=decoded["delta_mv"],
+            bench_ambient_c=float(bench_ambient_c),
+            bench_load_min=float(bench_load_min),
+            delta_t_tol_c=float(delta_t_tol_c),
+            max_delta_mv_gate=float(variant_cfg["max_delta_mv"]),
+        )
+
+        eol_sync_sig = (pack_serial, cell_batch_id, bms_variant, bms_fw_version, port_mode, raw_display_str)
+        if st.session_state.get("last_eol_sync_sig") != eol_sync_sig:
+            store.record_eol_frame(
+                pack_serial=pack_serial,
+                lot_id=cell_batch_id,
+                bms_variant=bms_variant,
+                bms_firmware=bms_fw_version,
+                port_source=port_mode,
+                decoded=decoded,
+                raw_hex=raw_display_str,
+            )
+            st.session_state["last_eol_sync_sig"] = eol_sync_sig
+
+        status_upper = str(decoded.get("status", "")).upper()
+        eol_passed = ("PASS" in status_upper) and ("FAIL" not in status_upper)
+        if eol_passed and thermal_gate["passed"]:
+            st.success(
+                f"✅ **EOL PASS (BMS + THERMAL GATE)** — Pack `{pack_serial}` verified via `{decoded['protocol']}` "
+                f"(Pack: `{decoded['pack_v']} V`, Current: `{decoded.get('current_a', 0.0):.1f} A`, `{decoded['crc_hex']}`)."
+            )
+        else:
+            st.error(
+                f"🛑 **EOL HOLD / REJECT** — Pack `{pack_serial}` flagged (`BMS: {decoded['status']}` | "
+                f"`Thermal Gate: {thermal_gate['verdict']}`)."
+            )
+
+        # Module 2 Thermal Quality Gate Diagnostic Card
+        st.markdown("#### 🌡️ Module 2: Predicted (ROM) vs. Measured (Bench) Thermal Quality Gate")
+        if thermal_gate["passed"]:
+            st.success(
+                f"**{thermal_gate['verdict']}** (ROM Cycle: `{thermal_gate['rom_cycle_ms']:.2f} ms` from `{rom_cfg['source_label']}`) — "
+                f"{thermal_gate['diagnosis']}"
+            )
+        else:
+            st.warning(
+                f"**{thermal_gate['verdict']}** (ROM Cycle: `{thermal_gate['rom_cycle_ms']:.2f} ms` from `{rom_cfg['source_label']}`) — "
+                f"{thermal_gate['diagnosis']}"
+            )
+
+        tg_m1, tg_m2, tg_m3, tg_m4 = st.columns(4)
+        tg_m1.metric("ROM Predicted Temp", f"{thermal_gate['pred_temp_c']:.1f} °C", f"{bench_load_min:.0f} min @ {abs(decoded.get('current_a', 0.0)):.1f} A", delta_color="off")
+        tg_m2.metric("Bench Measured Temp", f"{thermal_gate['meas_temp_c']:.1f} °C", f"Residual: {thermal_gate['temp_residual_c']:+.1f} °C (Gate ±{delta_t_tol_c:.1f}°C)", delta_color="off")
+        tg_m3.metric("Predicted vs. Meas ΔV", f"{thermal_gate['meas_delta_mv']:.1f} mV", f"ROM Expected: {thermal_gate['pred_delta_mv']:.1f} mV", delta_color="off")
+        tg_m4.metric("Thermal Gate Verdict", "PASS" if thermal_gate["passed"] else "FAIL", "TIM / Weld / Cell Check", delta_color="off")
+
+        with st.expander(f"📡 Raw Wire Capture — {decoded['protocol']} ({decoded['crc_hex']})", expanded=False):
+            st.code(raw_display_str, language="text")
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Pack Voltage / SOC", f"{decoded['pack_v']:.2f} V", f"SOC {decoded['soc']:.1f}% | {decoded.get('current_a', 0.0):+.1f} A", delta_color="off")
+        m2.metric("Max Cell Delta-V", f"{decoded['delta_mv']:.1f} mV", f"Gate ≤ {variant_cfg['max_delta_mv']:.0f} mV", delta_color="off")
+        m3.metric("Checksum & Faults", "VERIFIED" if decoded.get("checksum_ok") else "BAD CHECK", decoded["fault_code"][:26], delta_color="off")
+        m4.metric("BMS Frame Verdict", "PASS" if eol_passed else "FAIL", f"Max Temp {decoded['temp_c']:.1f}°C", delta_color="off")
+
+        uv_v = variant_cfg["uv_mv"] / 1000.0
+        ov_v = variant_cfg["ov_mv"] / 1000.0
+        cell_voltages = decoded.get("cell_voltages", [])
+        if cell_voltages:
+            cell_labels = [f"C{i:02d}" for i in range(1, len(cell_voltages) + 1)]
+            cell_colors = ["#EF4444" if (v < uv_v or v > ov_v) else "#2563EB" for v in cell_voltages]
+            min_cv = min(cell_voltages)
+            max_cv = max(cell_voltages)
+
+            fig_cells = go.Figure(
+                data=[
+                    go.Bar(
+                        x=cell_labels,
+                        y=cell_voltages,
+                        marker_color=cell_colors,
+                        text=[f"{v:.3f}V" for v in cell_voltages],
+                        textposition="outside",
+                        cliponaxis=False,
+                    )
+                ]
+            )
+            fig_cells.add_hline(y=uv_v, line_dash="dot", line_color="#DC2626", annotation_text=f"UVP ({uv_v:.2f}V)")
+            fig_cells.add_hline(y=ov_v, line_dash="dot", line_color="#F59E0B", annotation_text=f"OVP ({ov_v:.2f}V)")
+            fig_cells.update_layout(
+                title=f"Decoded Individual Cell Voltages ({len(cell_voltages)}S) — {decoded['protocol']}",
+                xaxis_title="Cell Index",
+                yaxis_title="Voltage (V)",
+                yaxis_range=[max(0.0, min(min_cv, uv_v) - 0.15), max(max_cv, ov_v) + 0.15],
+                height=350,
+                margin=dict(t=55),
+            )
+            st.plotly_chart(fig_cells, use_container_width=True)
+
+        st.markdown("### 📋 Per-Serial EOL Audit Certificate & EU Digital Battery Passport")
+        trace_df = pd.DataFrame(
+            [
+                {
+                    "Timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "Pack_Serial": pack_serial,
+                    "Cell_Batch_ID": cell_batch_id,
+                    "BMS_Variant": bms_variant,
+                    "Protocol": decoded["protocol"],
+                    "BMS_Firmware": bms_fw_version,
+                    "Pack_V": decoded["pack_v"],
+                    "Current_A": decoded.get("current_a", 0.0),
+                    "SOC_Pct": decoded["soc"],
+                    "Delta_mV": decoded["delta_mv"],
+                    "ROM_Pred_Temp_C": thermal_gate["pred_temp_c"],
+                    "Bench_Meas_Temp_C": thermal_gate["meas_temp_c"],
+                    "Thermal_Residual_C": thermal_gate["temp_residual_c"],
+                    "Thermal_Gate": thermal_gate["verdict"],
+                    "Fault_Register": decoded["fault_code"],
+                    "EOL_Status": decoded["status"],
+                }
+            ]
+        )
+
+        if hasattr(store, "export_battery_passport"):
+            passport_payload = dict(store.export_battery_passport(pack_serial, manufacturer_name=client_header))
+        else:
+            passport_payload = {
+                "regulationReference": "Regulation (EU) 2023/1542",
+                "batteryPackSerial": pack_serial,
+                "manufacturer": client_header,
+                "upstreamCellLotId": cell_batch_id,
+                "bmsHardwareVariant": bms_variant,
+                "bmsProtocol": decoded["protocol"],
+                "bmsFirmwareVersion": bms_fw_version,
+                "eolQualificationStatus": decoded["status"],
+                "verifiedPackVoltageV": decoded["pack_v"],
+                "maxCellVoltageSpreadMv": decoded["delta_mv"],
+                "checksumVerification": decoded["crc_hex"],
+            }
+        passport_payload["thermalQualityGateAudit"] = {
+            "romSource": rom_cfg["source_label"],
+            "romPredictedTempC": thermal_gate["pred_temp_c"],
+            "benchMeasuredTempC": thermal_gate["meas_temp_c"],
+            "tempResidualC": thermal_gate["temp_residual_c"],
+            "toleranceC": thermal_gate["delta_t_tol_c"],
+            "romPredictedDeltaMv": thermal_gate["pred_delta_mv"],
+            "benchMeasuredDeltaMv": thermal_gate["meas_delta_mv"],
+            "verdict": thermal_gate["verdict"],
+            "diagnosis": thermal_gate["diagnosis"],
+        }
+
+        safe_pack_slug = _safe_filename(pack_serial, fallback="PACK")
+        trace_csv_bytes = trace_df.to_csv(index=False).encode("utf-8")
+        passport_json_bytes = json.dumps(passport_payload, indent=2).encode("utf-8")
+        eol_pdf_bytes = (
+            generate_eol_bms_pdf(
+                pack_serial,
+                cell_batch_id,
+                bms_variant,
+                bms_fw_version,
+                decoded,
+                raw_display_str,
+                uv_v=uv_v,
+                ov_v=ov_v,
+                thermal_gate=thermal_gate,
+            )
+            if HAS_FPDF
+            else None
+        )
+
+        eol_cols = st.columns(3 if eol_pdf_bytes is not None else 2)
+        with eol_cols[0]:
+            st.download_button(
+                label="📊 Download Traceability + Thermal Log (.csv)",
+                data=trace_csv_bytes,
+                file_name=f"EOL_Traceability_{safe_pack_slug}.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
+        if eol_pdf_bytes is not None:
+            with eol_cols[1]:
+                st.download_button(
+                    label="📄 Download EOL Thermal Audit PDF (.pdf)",
+                    data=eol_pdf_bytes,
+                    file_name=f"EOL_Thermal_Audit_{safe_pack_slug}.pdf",
+                    mime="application/pdf",
+                    use_container_width=True,
+                )
+        with eol_cols[-1]:
+            st.download_button(
+                label="🌐 Download EU Battery Passport (.json)",
+                data=passport_json_bytes,
+                file_name=f"EU_Battery_Passport_{safe_pack_slug}.json",
+                mime="application/json",
+                use_container_width=True,
+            )
+
+        with st.expander("🧬 View Upstream Cell Genealogy & Lot Root-Cause History"):
+            trace = store.trace_pack_root_cause(pack_serial)
+            lot_cells = trace.get("lot_cells") if isinstance(trace, dict) else None
+            if isinstance(trace, dict) and trace.get("found") and isinstance(lot_cells, pd.DataFrame) and not lot_cells.empty:
+                lot_label = trace.get("pack", {}).get("lot_id", cell_batch_id)
+                st.caption(f"Showing all cells linked to upstream lot `{lot_label}` (ranked by DCIR):")
+                trace_cols = [
+                    c
+                    for c in [
+                        "cell_id",
+                        "hardware_schema",
+                        "discharge_cap_mah",
+                        "dcir_mohm",
+                        "coulombic_eff_pct",
+                        "grade_status",
+                    ]
+                    if c in lot_cells.columns
+                ]
+                st.dataframe(lot_cells[trace_cols], use_container_width=True, hide_index=True)
+            else:
+                st.info("Ingest cells under the same Lot ID in Tab 1 to see upstream cell-level genealogy linked to this pack.")
