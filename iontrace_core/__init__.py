@@ -10,7 +10,11 @@ from .analytics import (
 )
 from .bms_rs485 import (
     BMS_VARIANT_PROFILES,
+    decode_bms_capture,
     decode_rs485_bms_packet,
+    list_available_com_ports,
+    poll_live_bms_port,
+    simulate_bms_capture,
     simulate_rs485_bms_packet,
 )
 from .genealogy import GenealogyStore
@@ -25,11 +29,15 @@ __all__ = [
     "compute_dqdv_curve",
     "compute_pulse_metrics",
     "compute_qa_analytics",
+    "decode_bms_capture",
     "decode_rs485_bms_packet",
     "detect_columns",
     "generate_demo_lfp_batch",
+    "list_available_com_ports",
     "parse_cycler_file",
+    "poll_live_bms_port",
     "prepare_plot_df",
+    "simulate_bms_capture",
     "simulate_rs485_bms_packet",
     "simulate_virtual_pack",
 ]
