@@ -1150,4 +1150,7 @@ with tab_bms:
             else "A5 01 90 08 02 0D 00 00 75 03 03 4D 0A ..."
         )
         pasted_payload_text = st.text_area(
-            "Paste captured RS485 hex bytes or CAN 2.0B log lines (`ID#DATA` or `0x189
+         "Paste RS485 hex bytes or CAN 2.0B log lines:",
+         height=110,
+         placeholder=sample_hint,
+     )
