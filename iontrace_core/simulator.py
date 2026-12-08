@@ -1,4 +1,6 @@
+import datetime
 import json
+import time
 import numpy as np
 import pandas as pd
 
@@ -34,6 +36,220 @@ def _build_load_profile(profile_name: str, nominal_cap_ah: float, n_parallel: in
     return t, np.full_like(t, -1.5 * pack_cap_ah)
 
 
+def compute_bms_derating_curve(
+    pack_cap_ah: float,
+    n_parallel: int,
+    worst_dcir_mohm: float,
+    ha_w_k: float,
+    otp_c: float = 60.0,
+    max_dchg_c: float = 2.5,
+    max_chg_c: float = 1.0,
+) -> pd.DataFrame:
+    """
+    Module 1 -> Module 3 output: generates a physics-bounded BMS thermal derating
+    lookup table (Max Discharge/Charge Current vs. Cell Temperature) using the
+    calibrated 1D thermal ROM (I^2 * R <= hA_center * (T_otp - T)).
+    """
+    r_worst_ohm = max(0.002, worst_dcir_mohm / 1000.0)
+    ha_center = max(0.04, ha_w_k * 0.82)
+    base_dchg_a = max_dchg_c * pack_cap_ah
+    base_chg_a = max_chg_c * pack_cap_ah
+
+    # Temperature breakpoints spanning cold-weather LFP protection through OTP cutoff
+    raw_temps = sorted(
+        {
+            0.0,
+            5.0,
+            10.0,
+            25.0,
+            35.0,
+            max(38.0, otp_c - 15.0),
+            max(40.0, otp_c - 10.0),
+            max(42.0, otp_c - 5.0),
+            float(otp_c),
+        }
+    )
+
+    rows = []
+    for temp in raw_temps:
+        if temp >= otp_c:
+            dchg_a = 0.0
+            chg_a = 0.0
+            action = "HARD CUTOFF (Open Contactor — OTP)"
+        else:
+            # Thermally sustainable current with 2C safety buffer below OTP
+            dt_margin = max(0.0, (otp_c - 2.0) - temp)
+            i_cell_therm = np.sqrt((ha_center * dt_margin) / r_worst_ohm)
+            # Apply smooth ramp when within 12C of OTP
+            ramp_factor = 1.0 if (otp_c - temp) >= 12.0 else max(0.0, (otp_c - temp) / 12.0)
+            i_pack_therm = max(0.0, n_parallel * i_cell_therm)
+            dchg_a = min(base_dchg_a, i_pack_therm, base_dchg_a * ramp_factor)
+
+            # LFP low-temperature charge protection (prevent lithium plating <= 0C)
+            if temp <= 0.0:
+                chg_a = 0.0
+                action = "CHARGE INHIBIT (LFP Cold-Plating Guard)"
+            elif temp < 10.0:
+                chg_a = min(base_chg_a * (temp / 10.0), dchg_a)
+                action = "Cold Charge Derating"
+            elif (otp_c - temp) <= 5.0:
+                chg_a = min(base_chg_a * 0.25, dchg_a)
+                action = "Severe Thermal Derating (Warn)"
+            elif (otp_c - temp) <= 12.0:
+                chg_a = min(base_chg_a * 0.6, dchg_a)
+                action = "Moderate Thermal Derating"
+            else:
+                chg_a = min(base_chg_a, dchg_a)
+                action = "Nominal Full Power"
+
+        dchg_c = (dchg_a / pack_cap_ah) if pack_cap_ah > 0 else 0.0
+        rows.append(
+            {
+                "Cell Temp (°C)": round(temp, 1),
+                "Max Discharge (A)": round(float(dchg_a), 1),
+                "Max Discharge (C)": round(float(dchg_c), 2),
+                "Max Charge (A)": round(float(chg_a), 1),
+                "BMS Action": action,
+            }
+        )
+
+    return pd.DataFrame(rows)
+
+
+def build_bms_calibration_payload(
+    sim_res: dict,
+    derating_df: pd.DataFrame,
+    client_header: str,
+    chemistry_label: str,
+    lot_tag: str,
+) -> dict:
+    """
+    Module 3 Lite output: standardized BMS calibration & thermal derating
+    parameter sheet ready for engineering sign-off and Daly/JBD/CAN configuration.
+    """
+    return {
+        "schemaVersion": "iontrace.bms.calibration.v1",
+        "generatedAtUtc": datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "manufacturer": client_header,
+        "upstreamCellLotId": lot_tag,
+        "chemistry": chemistry_label,
+        "packArchitecture": f"{sim_res['n_series']}S{sim_res['n_parallel']}P",
+        "thermalRomCalibration": {
+            "modelType": "1D_ElectroThermal_ECM_ROM_v1",
+            "fmuBridgeReady": True,
+            "gradeACapacityMah": sim_res["healthy_cap_mah"],
+            "gradeADcir10sMohm": sim_res["healthy_dcir_mohm"],
+            "worstCellDcir10sMohm": sim_res["outlier_dcir_mohm"]
+            if sim_res["outlier_idx"] is not None
+            else sim_res["healthy_dcir_mohm"],
+            "thermalMassJPerK": sim_res["thermal_mass_j_k"],
+            "convectiveCoolingWPerK": sim_res["ha_w_k"],
+            "coolingMode": sim_res["cooling_mode"],
+            "romSolveLatencyMs": sim_res.get("rom_cycle_ms", 1.0),
+        },
+        "validatedProtectionThresholds": {
+            "cellUvpCutoffV": sim_res["uvp_v"],
+            "cellOvpCutoffV": sim_res["ovp_v"],
+            "cellOtpCutoffC": sim_res["otp_c"],
+            "cellUtpChargeCutoffC": 0.0,
+            "maxCellImbalanceMv": sim_res["max_delta_mv_gate"],
+            "virtualValidationVerdict": "PASS" if sim_res["passed"] else "HOLD_OUTLIER_REQUIRED",
+        },
+        "thermalDeratingCurve": derating_df.to_dict(orient="records"),
+    }
+
+
+def evaluate_eol_thermal_gate(
+    rom_cfg: dict,
+    measured_temp_c: float,
+    measured_current_a: float,
+    measured_delta_mv: float,
+    bench_ambient_c: float = 30.0,
+    bench_load_min: float = 10.0,
+    delta_t_tol_c: float = 4.0,
+    max_delta_mv_gate: float = 50.0,
+) -> dict:
+    """
+    Module 2: Line-Integrated Thermal Quality Gate.
+    Executes the calibrated Module 1 1D ROM analytically (< 1 ms) against the
+    EOL test bench's actual current, ambient temperature, and test duration to
+    flag packs where |T_measured - T_predicted| exceeds tolerance (TIM voids,
+    loose busbar welds, cooling defects, or unscreened high-DCIR cells).
+    """
+    t0 = time.perf_counter()
+
+    n_parallel = max(1, int(rom_cfg.get("n_parallel", 1)))
+    r_healthy_ohm = max(0.002, float(rom_cfg.get("healthy_dcir_mohm", 14.4)) / 1000.0)
+    c_th = max(30.0, float(rom_cfg.get("thermal_mass_j_k", 145.0)))
+    ha_center = max(0.04, float(rom_cfg.get("ha_w_k", 0.14)) * 0.82)
+
+    i_cell = abs(float(measured_current_a)) / float(n_parallel)
+    t_sec = max(0.0, float(bench_load_min) * 60.0)
+
+    # Exact closed-form solution of C_th * dT/dt = I^2*R - hA*(T - T_amb)
+    q_gen_w = (i_cell ** 2) * r_healthy_ohm
+    dt_steady = q_gen_w / ha_center
+    pred_rise_c = dt_steady * (1.0 - float(np.exp(-(ha_center * t_sec) / c_th)))
+    pred_temp_c = float(bench_ambient_c) + pred_rise_c
+
+    # Expected Grade-A cell-to-cell voltage spread at bench current (nominal OCV noise + 6% R spread)
+    pred_delta_mv = 12.0 + (i_cell * (0.06 * r_healthy_ohm) * 1000.0)
+
+    temp_residual_c = float(measured_temp_c) - pred_temp_c
+    dv_residual_mv = float(measured_delta_mv) - pred_delta_mv
+
+    thermal_pass = abs(temp_residual_c) <= float(delta_t_tol_c)
+    voltage_pass = float(measured_delta_mv) <= float(max_delta_mv_gate)
+
+    if thermal_pass and voltage_pass:
+        gate_verdict = "PASS — Thermal & Contact Integrity Verified"
+        diagnosis = "Measured NTC temperature and ΔV match the calibrated Module 1 ROM within production tolerance."
+    elif (not thermal_pass) and (not voltage_pass):
+        gate_verdict = "FAIL — Thermal + Imbalance Anomaly"
+        diagnosis = (
+            f"Measured cell temp exceeds ROM prediction by {temp_residual_c:+.1f}°C alongside {measured_delta_mv:.0f} mV spread. "
+            "Inspect for high-DCIR outlier cell, weak spot-weld/busbar joint, or missing TIM pad."
+        )
+    elif not thermal_pass:
+        gate_verdict = "FAIL — Thermal Signature Deviation (ΔT Gate)"
+        if temp_residual_c > 0:
+            diagnosis = (
+                f"Pack ran {temp_residual_c:+.1f}°C hotter than ROM predicted ({pred_temp_c:.1f}°C). "
+                "Likely TIM gap/void, loose busbar contact resistance, or blocked enclosure cooling."
+            )
+        else:
+            diagnosis = (
+                f"Measured NTC reads {temp_residual_c:+.1f}°C below ROM prediction ({pred_temp_c:.1f}°C). "
+                "Check for detached/poorly bonded NTC thermistor or wrong ambient setting."
+            )
+    else:
+        gate_verdict = "FAIL — Voltage Imbalance Gate (ΔV)"
+        diagnosis = (
+            f"Thermal signature is nominal ({temp_residual_c:+.1f}°C), but cell ΔV ({measured_delta_mv:.0f} mV) "
+            "exceeds EOL gate. Re-balance string or inspect weak cell SOC/sense-wire tap."
+        )
+
+    rom_cycle_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    return {
+        "passed": thermal_pass and voltage_pass,
+        "thermal_pass": thermal_pass,
+        "voltage_pass": voltage_pass,
+        "pred_temp_c": round(pred_temp_c, 1),
+        "meas_temp_c": round(float(measured_temp_c), 1),
+        "temp_residual_c": round(temp_residual_c, 1),
+        "delta_t_tol_c": round(float(delta_t_tol_c), 1),
+        "pred_delta_mv": round(pred_delta_mv, 1),
+        "meas_delta_mv": round(float(measured_delta_mv), 1),
+        "dv_residual_mv": round(dv_residual_mv, 1),
+        "bench_ambient_c": round(float(bench_ambient_c), 1),
+        "bench_load_min": round(float(bench_load_min), 1),
+        "rom_cycle_ms": rom_cycle_ms,
+        "verdict": gate_verdict,
+        "diagnosis": diagnosis,
+    }
+
+
 def simulate_virtual_pack(
     batch_df: pd.DataFrame | None,
     n_series: int = 16,
@@ -48,9 +264,11 @@ def simulate_virtual_pack(
     max_delta_mv: float = 150.0,
 ) -> dict:
     """
-    1D Equivalent Circuit + Lumped Thermal Pack Simulator calibrated directly
-    from Tab 1 graded cell capacity and R10s DCIR.
+    Module 1: 1D Equivalent Circuit + Lumped Thermal Pack Simulator (ROM v1)
+    calibrated directly from Tab 1 graded cell capacity and R10s DCIR.
     """
+    t_start = time.perf_counter()
+
     if batch_df is not None and not batch_df.empty:
         grade_a = batch_df[batch_df["Auto-Grade"].astype(str).str.startswith("Grade A")]
         holds = batch_df[~batch_df["Auto-Grade"].astype(str).str.startswith("Grade A")]
@@ -192,6 +410,17 @@ def simulate_virtual_pack(
     hotspot_delta_c = float(np.max(final_t) - np.min(final_t))
     max_delta_v_seen = float(np.max(delta_mv_hist))
 
+    pack_cap_ah = (h_cap_mah / 1000.0) * n_parallel
+    worst_dcir_mohm = o_dcir_mohm if include_outlier else h_dcir_mohm
+    derating_df = compute_bms_derating_curve(
+        pack_cap_ah=pack_cap_ah,
+        n_parallel=n_parallel,
+        worst_dcir_mohm=worst_dcir_mohm,
+        ha_w_k=ha_w_k,
+        otp_c=float(otp_c),
+    )
+    rom_cycle_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+
     return {
         "passed": trip_step is None,
         "trip_time_min": round(float(t_min[-1]), 1),
@@ -216,6 +445,8 @@ def simulate_virtual_pack(
         "outlier_dcir_mohm": round(o_dcir_mohm, 2),
         "thermal_mass_j_k": round(thermal_mass_j_k, 1),
         "ha_w_k": round(ha_w_k, 3),
+        "rom_cycle_ms": rom_cycle_ms,
+        "derating_df": derating_df,
         "t_min": t_min,
         "v_hist": v_hist,
         "t_hist": t_hist,
@@ -239,9 +470,9 @@ def simulate_virtual_pack(
 def build_pack_canvas_html(sim_res: dict) -> tuple[str, int]:
     """
     Builds a self-contained, 60fps HTML5 <canvas> electro-thermal pack physics
-    animation inspired by myPhysicsLab (serpentine linked cells, animated
-    busbar current pulses, live I^2R heat-flux vectors, voltage-sag indicators,
-    and BMS contactor trip animation). Returns (html_string, recommended_height_px).
+    animation (serpentine linked cells, animated busbar current pulses, live
+    I^2R heat-flux vectors, voltage-sag indicators, and BMS contactor trip).
+    Returns (html_string, recommended_height_px).
     """
     n_steps = len(sim_res["t_min"])
     max_keyframes = 240
@@ -435,7 +666,7 @@ def build_pack_canvas_html(sim_res: dict) -> tuple[str, int]:
       <span><span class="dot" style="background:#EF4444;"></span>Thermal Hot-Spot / I²R Heat Vector</span>
       <span><span class="dot" style="background:#38BDF8;"></span>Busbar Current Flow</span>
     </div>
-    <span>Client-side 60fps Electro-Thermal Physics Engine</span>
+    <span>Client-side 60fps Electro-Thermal ROM Engine</span>
   </div>
 </div>
 
@@ -583,7 +814,6 @@ function computeLayout() {
     let col = i;
     if (SIM.twoRows && i >= cols) {
       row = 1;
-      // Serpentine U-path: bottom row runs right-to-left so B- and B+ both exit at left toward BMS
       col = (cols - 1) - (i - cols);
     }
     const x = startX + col * (cellW + gapX);
@@ -608,16 +838,13 @@ function buildBusbarPath() {
   const first = cells[0];
   const last = cells[cells.length - 1];
 
-  // B- exit from BMS top-right to Cell 0
   pts.push({ x: bmsRight, y: first.cy });
   for (let i = 0; i < cells.length; i++) {
     pts.push({ x: cells[i].cx, y: cells[i].cy });
   }
   if (SIM.twoRows) {
-    // Serpentine U-path returns directly from bottom-left cell to BMS bottom-right
     pts.push({ x: bmsRight, y: last.cy });
   } else {
-    // 1-row return busbar along bottom rail back to BMS
     const railY = first.botY + 34;
     pts.push({ x: last.cx + last.w * 0.45, y: last.cy });
     pts.push({ x: last.cx + last.w * 0.45, y: railY });
@@ -646,7 +873,6 @@ function drawGrid() {
 function drawBusbarsAndFlow(iPack, tripped) {
   const pts = BUSBAR_PTS;
   ctx.save();
-  // Copper busbar backbone
   ctx.strokeStyle = tripped ? "#475569" : "#92400E";
   ctx.lineWidth = 8;
   ctx.lineJoin = "round";
@@ -660,7 +886,6 @@ function drawBusbarsAndFlow(iPack, tripped) {
   ctx.lineWidth = 3.5;
   ctx.stroke();
 
-  // Animated current pulses along busbar segments
   if (!tripped && Math.abs(iPack) > 0.05) {
     const isCharge = iPack < 0;
     const isSurge = iPack > SIM.maxAbsI * 0.72;
@@ -710,7 +935,6 @@ function drawBMSUnit(packV, iPack, deltaMv, tripped) {
   ctx.strokeStyle = tripped ? "#EF4444" : "#3B82F6";
   ctx.stroke();
 
-  // Header strip
   roundRect(x + 1, y + 1, w - 2, 34, 9);
   ctx.fillStyle = tripped ? "rgba(220,38,38,0.28)" : "rgba(37,99,235,0.22)";
   ctx.fill();
@@ -720,7 +944,6 @@ function drawBMSUnit(packV, iPack, deltaMv, tripped) {
   ctx.textAlign = "center";
   ctx.fillText("IONTRACE BMS", x + w / 2, y + 22);
 
-  // Contactor breaker graphic
   const cy = y + 76;
   const lx = x + 28;
   const rx = x + w - 28;
@@ -735,7 +958,6 @@ function drawBMSUnit(packV, iPack, deltaMv, tripped) {
   ctx.moveTo(rx - 24, cy); ctx.lineTo(rx, cy);
   ctx.stroke();
 
-  // Switch blade (closed emerald vs. open crimson)
   ctx.strokeStyle = tripped ? "#EF4444" : "#10B981";
   ctx.lineWidth = 3.5;
   ctx.beginPath();
@@ -754,7 +976,6 @@ function drawBMSUnit(packV, iPack, deltaMv, tripped) {
   ctx.font = "700 11px sans-serif";
   ctx.fillText(tripped ? "OPEN (TRIPPED)" : "CLOSED (ACTIVE)", x + w / 2, cy + 20);
 
-  // Live telemetry rows inside BMS box
   const statsY = y + 122;
   const rows = [
     ["PACK VOLT", packV.toFixed(1) + " V"],
@@ -788,7 +1009,6 @@ function renderFrame(ff) {
   const atEnd = ff >= maxFrame - 0.01;
   const tripped = !SIM.passed && atEnd;
 
-  // Update HUD pills
   timeNowEl.textContent = tMin.toFixed(1) + " min";
   scrubber.value = String(Math.round(ff));
 
@@ -820,7 +1040,6 @@ function renderFrame(ff) {
 
   drawGrid();
 
-  // Module enclosure
   const m = LAYOUT.modBox;
   ctx.save();
   roundRect(m.x, m.y, m.w, m.h, 12);
@@ -833,7 +1052,7 @@ function renderFrame(ff) {
   ctx.fillStyle = "#94A3B8";
   ctx.font = "600 11.5px sans-serif";
   ctx.textAlign = "left";
-  ctx.fillText(`VIRTUAL BATTERY MODULE (${SIM.nSeries}S${SIM.nParallel}P SERPENTINE STRING)`, m.x + 14, m.y + 20);
+  ctx.fillText(`MODULE 1: THERMAL DIGITAL TWIN (${SIM.nSeries}S${SIM.nParallel}P SERPENTINE STRING)`, m.x + 14, m.y + 20);
   ctx.textAlign = "right";
   ctx.fillText(`AMBIENT: ${SIM.ambientC.toFixed(0)}°C  |  OTP GATE: ${SIM.otpC.toFixed(0)}°C`, m.x + m.w - 14, m.y + 20);
   ctx.restore();
@@ -856,7 +1075,6 @@ function renderFrame(ff) {
     const isTripCell = tripped && SIM.tripCellIdx === c;
     const tCol = tempToColor(tVal);
 
-    // Thermal halo glow on hot cells
     if (tCol.ratio > 0.35 || isTripCell) {
       ctx.save();
       const glowRadius = box.w * (isTripCell ? (0.95 + 0.15 * Math.sin(pulsePhase * 6)) : 0.78);
@@ -871,30 +1089,25 @@ function renderFrame(ff) {
       ctx.restore();
     }
 
-    // Metallic cell terminal nub on top
     ctx.fillStyle = "#94A3B8";
     roundRect(box.cx - box.w * 0.2, box.y - 6, box.w * 0.4, 7, 2);
     ctx.fill();
 
-    // Cell body
     ctx.save();
     roundRect(box.x, box.y, box.w, box.h, 8);
     ctx.fillStyle = "#111827";
     ctx.fill();
 
-    // Thermal tint fill inside casing
     roundRect(box.x + 2, box.y + 2, box.w - 4, box.h - 4, 6);
     ctx.fillStyle = `rgba(${tCol.r}, ${tCol.g}, ${tCol.b}, ${0.22 + tCol.ratio * 0.42})`;
     ctx.fill();
 
-    // Left-edge vertical SOC bar
     const socBarH = Math.max(4, (box.h - 14) * Math.max(0, Math.min(1, socVal)));
     ctx.fillStyle = "rgba(15, 23, 42, 0.75)";
     ctx.fillRect(box.x + 5, box.y + 7, 4, box.h - 14);
     ctx.fillStyle = "#38BDF8";
     ctx.fillRect(box.x + 5, box.y + box.h - 7 - socBarH, 4, socBarH);
 
-    // Cell border
     roundRect(box.x, box.y, box.w, box.h, 8);
     if (isTripCell) {
       ctx.strokeStyle = "#FF3B3B";
@@ -911,7 +1124,6 @@ function renderFrame(ff) {
     ctx.setLineDash([]);
     ctx.restore();
 
-    // Cell text telemetry
     const compact = box.w < 68;
     ctx.save();
     ctx.textAlign = "center";
@@ -934,7 +1146,6 @@ function renderFrame(ff) {
     }
     ctx.restore();
 
-    // Physics Vectors: I^2R heat-flux arrows (red, top/bottom outward) + I*R voltage sag arrow (amber)
     if (showVectors && !tripped) {
       const heatNorm = Math.min(1, qGenVal / SIM.maxQGen);
       if (heatNorm > 0.06) {
@@ -955,7 +1166,6 @@ function renderFrame(ff) {
     }
   }
 
-  // Bottom status banner inside canvas on trip or clean completion
   if (atEnd) {
     ctx.save();
     const bannerH = 30;
@@ -994,7 +1204,6 @@ function tick() {
       frameFloat = Math.min(maxFrame, frameFloat + speed);
     } else {
       holdAtEndFrames += 1;
-      // Pause ~2.5s on the BMS trip/pass result so the viewer reads it, then loop smoothly
       if (holdAtEndFrames > 150) {
         frameFloat = 0;
         holdAtEndFrames = 0;
