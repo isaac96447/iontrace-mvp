@@ -24,12 +24,14 @@ from iontrace_core import (
     compute_dqdv_curve,
     compute_pulse_metrics,
     compute_qa_analytics,
-    decode_rs485_bms_packet,
+    decode_bms_capture,
     detect_columns,
     generate_demo_lfp_batch,
+    list_available_com_ports,
     parse_cycler_file,
+    poll_live_bms_port,
     prepare_plot_df,
-    simulate_rs485_bms_packet,
+    simulate_bms_capture,
     simulate_virtual_pack,
 )
 from iontrace_core.analytics import resolve_capacity_series
@@ -411,7 +413,7 @@ def generate_eol_bms_pdf(
     bms_fw_version: str,
     decoded: dict,
     raw_hex: str,
-    uv_v: float = 3.00,
+    uv_v: float = 2.80,
     ov_v: float = 3.65,
 ) -> bytes:
     if not HAS_FPDF:
@@ -438,9 +440,9 @@ def generate_eol_bms_pdf(
     pdf.cell(93, 6, _pdf_safe(f"Timestamp: {ts_str}"))
     pdf.cell(93, 6, _pdf_safe(f"Cell Lot / Batch ID: {cell_batch_id}"), ln=True)
     pdf.cell(93, 6, _pdf_safe(f"BMS Firmware: {bms_fw_version}"))
-    pdf.cell(93, 6, _pdf_safe(f"Pack Voltage: {decoded['pack_v']:.2f} V  |  CRC16: {decoded['crc_hex']}"), ln=True)
+    pdf.cell(93, 6, _pdf_safe(f"Pack V / I: {decoded['pack_v']:.2f} V / {decoded.get('current_a', 0.0):.1f} A"), ln=True)
     pdf.cell(93, 6, _pdf_safe(f"SOC Readback: {decoded['soc']}%   |   Max Temp: {decoded['temp_c']} C"))
-    pdf.cell(93, 6, _pdf_safe(f"Max Delta-V: {decoded['delta_mv']} mV   |   Fault Register: {decoded['fault_code']}"), ln=True)
+    pdf.cell(93, 6, _pdf_safe(f"Max Delta-V: {decoded['delta_mv']} mV   |   Check: {decoded['crc_hex']}"), ln=True)
 
     pdf.ln(3)
     status_upper = str(decoded.get("status", "")).upper()
@@ -457,9 +459,9 @@ def generate_eol_bms_pdf(
     pdf.ln(5)
     pdf.set_text_color(15, 23, 42)
     pdf.set_font("Helvetica", "B", 9)
-    pdf.cell(186, 6, "Captured Raw RS485 Frame (Hex):", ln=True)
-    pdf.set_font("Courier", "", 7.8)
-    pdf.multi_cell(186, 4.8, _pdf_safe(raw_hex), border=1)
+    pdf.cell(186, 6, _pdf_safe(f"Captured Frame Telemetry ({decoded.get('protocol', 'RS485')}):"), ln=True)
+    pdf.set_font("Courier", "", 7.4)
+    pdf.multi_cell(186, 4.4, _pdf_safe(raw_hex[:700]), border=1)
 
     pdf.ln(4)
     cell_voltages = decoded.get("cell_voltages", [])
@@ -994,6 +996,13 @@ with tab_sim:
         otp_c=float(otp_c),
         max_delta_mv=float(max_delta_mv),
     )
+    st.session_state["latest_sim_summary"] = {
+        "n_series": n_series,
+        "passed": sim_res["passed"],
+        "max_delta_mv": sim_res["max_delta_mv"],
+        "peak_temp_c": sim_res["peak_temp_c"],
+        "include_outlier": include_outlier,
+    }
 
     if sim_res["passed"]:
         st.success(
@@ -1012,11 +1021,9 @@ with tab_sim:
     km3.metric("Max Cell Imbalance", f"{sim_res['max_delta_mv']:.1f} mV", f"Gate ≤ {max_delta_mv} mV", delta_color="off")
     km4.metric("Run Duration to Cutoff", f"{sim_res['trip_time_min']:.1f} min", sim_res["outlier_label"][:22], delta_color="off")
 
-    # Hero 60fps HTML5 Physics Canvas
     canvas_html, canvas_height = build_pack_canvas_html(sim_res)
     components.html(canvas_html, height=canvas_height, scrolling=False)
 
-    # Detailed Engineering Trajectories Below
     p_col1, p_col2 = st.columns(2)
 
     fig_v = go.Figure()
@@ -1098,228 +1105,49 @@ with tab_sim:
         )
 
 # ==============================================================================
-# TAB 3: LIVE BMS EOL TEST + PACK TRACEABILITY & EU BATTERY PASSPORT
+# TAB 3: LIVE BMS EOL TEST (DALY RS485, JBD RS485, DALY CAN 2.0B, MODBUS)
 # ==============================================================================
 with tab_bms:
-    st.subheader("End-of-Line (EOL) BMS Frame Decoder & Pack Traceability")
+    st.subheader("🔌 Multi-Protocol BMS EOL Decoder (Daly RS485 / JBD RS485 / CAN 2.0B)")
+    st.caption(
+        "Decode real hardware frames from Daly (0xA5), JBD/Jiabaida (0xDD), Daly CAN 2.0B (29-bit), "
+        "or Modbus RTU BMS units, verify checksums, and issue traceable EOL QA certificates."
+    )
+
+    detected_ports = list_available_com_ports()
+    port_options = ["Simulator (Authentic Protocol Frames)", "Paste Raw Hex / CAN Dump"]
+    port_device_map = {}
+    for p_info in detected_ports:
+        port_options.append(f"Live USB: {p_info['label']}")
+        port_device_map[f"Live USB: {p_info['label']}"] = p_info["device"]
+    if not detected_ports:
+        for fallback_port in ("COM3", "COM4", "COM5"):
+            label = f"Manual Port: {fallback_port} (Local Windows)"
+            port_options.append(label)
+            port_device_map[label] = fallback_port
+
     col_a, col_b, col_c = st.columns(3)
     with col_a:
-        pack_serial = st.text_input("Scan / Enter Pack Barcode", value="JAS-48V100AH-2026-0084").strip() or "PACK-UNLABELED"
+        pack_serial = st.text_input("Scan / Enter Pack Barcode", value="TRS-48V100AH-2026-0084").strip() or "PACK-UNLABELED"
         cell_batch_id = st.text_input("Upstream Cell Lot / Batch ID", value=lot_tag).strip() or lot_tag
     with col_b:
-        bms_variant = st.selectbox("BMS Variant Profile", list(BMS_VARIANT_PROFILES.keys()))
+        bms_variant = st.selectbox("BMS Hardware & Protocol Profile", list(BMS_VARIANT_PROFILES.keys()))
         variant_cfg = BMS_VARIANT_PROFILES[bms_variant]
         bms_fw_version = st.text_input("Flashed BMS Firmware", value=variant_cfg["default_fw"]).strip() or variant_cfg["default_fw"]
     with col_c:
-        port_mode = st.selectbox("Connection Port", ["Simulator (Demo RS485 Stream)", "COM3", "COM4", "COM5"])
-        inject_fault = st.checkbox("Simulate Cell 12 Imbalance / Fault Frame", value=False)
-
-    capture_clicked = st.button("⚡ Capture & Decode Live RS485 Frame", use_container_width=True)
-    current_bms_cfg_sig = (bms_variant, port_mode, inject_fault)
-    serial_error = None
-
-    if (
-        "bms_raw_pkt" not in st.session_state
-        or st.session_state.get("bms_cfg_sig") != current_bms_cfg_sig
-        or capture_clicked
-    ):
-        if port_mode.startswith("COM"):
-            frame_len = 3 + (variant_cfg["num_cells"] * 2) + 6 + 2
-            try:
-                import serial
-
-                with serial.Serial(port_mode, baudrate=9600, timeout=2.0) as ser:
-                    raw_pkt_live = ser.read(frame_len)
-                if len(raw_pkt_live) != frame_len:
-                    serial_error = (
-                        f"Timed out reading `{port_mode}`: expected {frame_len} bytes, received {len(raw_pkt_live)} bytes. "
-                        "Check RS485 wiring/baud rate or switch to **Simulator**."
-                    )
-                else:
-                    st.session_state["bms_raw_pkt"] = raw_pkt_live
-                    st.session_state["bms_cfg_sig"] = current_bms_cfg_sig
-            except Exception as exc:
-                serial_error = (
-                    f"Could not open serial port `{port_mode}` ({exc}). "
-                    "Hardware COM ports require running locally on Windows; switch to **Simulator** on Streamlit Cloud."
-                )
+        port_mode = st.selectbox("Capture Source / COM Port", port_options)
+        if port_mode.startswith("Simulator"):
+            inject_fault = st.checkbox("Simulate Cell 12 UVP & Imbalance Fault", value=False)
         else:
-            st.session_state["bms_raw_pkt"] = simulate_rs485_bms_packet(
-                variant_cfg["num_cells"],
-                variant_cfg["nom_mv"],
-                inject_fault=inject_fault,
-            )
-            st.session_state["bms_cfg_sig"] = current_bms_cfg_sig
+            inject_fault = False
+            st.caption(f"Protocol: `{variant_cfg['protocol']}` @ `{variant_cfg['baudrate']} bps`")
 
-    if serial_error:
-        st.error(f"🔌 {serial_error}")
-
-    if "bms_raw_pkt" in st.session_state and not serial_error:
-        raw_pkt = st.session_state["bms_raw_pkt"]
-        raw_hex_str = " ".join(f"{b:02X}" for b in raw_pkt)
-        decoded = decode_rs485_bms_packet(
-            raw_pkt,
-            num_cells=variant_cfg["num_cells"],
-            uv_mv=variant_cfg["uv_mv"],
-            ov_mv=variant_cfg["ov_mv"],
-            max_delta_mv=variant_cfg["max_delta_mv"],
+    pasted_payload_text = ""
+    if port_mode == "Paste Raw Hex / CAN Dump":
+        sample_hint = (
+            "18904001#020D00007503034D\n18924001#4701460100000000\n18954001#010CD00CD20CCE00"
+            if variant_cfg["protocol"] == "daly_can"
+            else "A5 01 90 08 02 0D 00 00 75 03 03 4D 0A ..."
         )
-
-        eol_sync_sig = (pack_serial, cell_batch_id, bms_variant, bms_fw_version, port_mode, raw_hex_str)
-        if st.session_state.get("last_eol_sync_sig") != eol_sync_sig:
-            store.record_eol_frame(
-                pack_serial=pack_serial,
-                lot_id=cell_batch_id,
-                bms_variant=bms_variant,
-                bms_firmware=bms_fw_version,
-                port_source=port_mode,
-                decoded=decoded,
-                raw_hex=raw_hex_str,
-            )
-            st.session_state["last_eol_sync_sig"] = eol_sync_sig
-
-        status_upper = str(decoded.get("status", "")).upper()
-        eol_passed = ("PASS" in status_upper) and ("FAIL" not in status_upper)
-        if eol_passed:
-            st.success(f"✅ **{decoded['status']}** — Pack `{pack_serial}` verified (Pack: `{decoded['pack_v']} V`, CRC16: `{decoded['crc_hex']}`).")
-        else:
-            st.error(f"🛑 **{decoded['status']}** — Pack `{pack_serial}` tripped EOL gate (`Delta-V = {decoded['delta_mv']} mV`, Fault: `{decoded['fault_code']}`).")
-
-        st.code(f"RX [{port_mode}]: {raw_hex_str}", language="text")
-
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("SOC Readback", f"{decoded['soc']}%", f"Pack {decoded['pack_v']:.2f} V", delta_color="off")
-        m2.metric("Max Cell Delta-V", f"{decoded['delta_mv']} mV", f"Gate ≤ {variant_cfg['max_delta_mv']:.0f} mV", delta_color="off")
-        m3.metric("Fault Register", decoded["fault_code"], f"CRC16 {decoded['crc_hex']}", delta_color="off")
-        m4.metric("EOL Status", "PASS" if eol_passed else "FAIL", f"Max Temp {decoded['temp_c']}°C", delta_color="off")
-
-        uv_v = variant_cfg["uv_mv"] / 1000.0
-        ov_v = variant_cfg["ov_mv"] / 1000.0
-        cell_voltages = decoded["cell_voltages"]
-        cell_labels = [f"C{i:02d}" for i in range(1, len(cell_voltages) + 1)]
-        cell_colors = ["#EF4444" if (v < uv_v or v > ov_v) else "#2563EB" for v in cell_voltages]
-        min_cv = min(cell_voltages) if cell_voltages else 0.0
-        max_cv = max(cell_voltages) if cell_voltages else 4.0
-
-        fig_cells = go.Figure(
-            data=[
-                go.Bar(
-                    x=cell_labels,
-                    y=cell_voltages,
-                    marker_color=cell_colors,
-                    text=[f"{v:.3f}V" for v in cell_voltages],
-                    textposition="outside",
-                    cliponaxis=False,
-                )
-            ]
-        )
-        fig_cells.update_layout(
-            title=f"Individual Cell Voltages ({len(cell_voltages)}S) — Safe Window: {uv_v:.2f}V to {ov_v:.2f}V",
-            xaxis_title="Cell Index",
-            yaxis_title="Voltage (V)",
-            yaxis_range=[max(0.0, min_cv - 0.15), max_cv + 0.15],
-            height=340,
-            margin=dict(t=55),
-        )
-        st.plotly_chart(fig_cells, use_container_width=True)
-
-        st.markdown("### 📋 Pack QA Certificate & EU Digital Battery Passport")
-        trace_df = pd.DataFrame(
-            [
-                {
-                    "Timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    "Pack_Serial": pack_serial,
-                    "Cell_Batch_ID": cell_batch_id,
-                    "BMS_Variant": bms_variant,
-                    "BMS_Firmware": bms_fw_version,
-                    "Pack_V": decoded["pack_v"],
-                    "SOC_Pct": decoded["soc"],
-                    "Delta_mV": decoded["delta_mv"],
-                    "Fault_Register": decoded["fault_code"],
-                    "EOL_Status": decoded["status"],
-                }
-            ]
-        )
-
-        if hasattr(store, "export_battery_passport"):
-            passport_payload = store.export_battery_passport(pack_serial, manufacturer_name=client_header)
-        else:
-            passport_payload = {
-                "regulationReference": "Regulation (EU) 2023/1542",
-                "batteryPackSerial": pack_serial,
-                "manufacturer": client_header,
-                "upstreamCellLotId": cell_batch_id,
-                "bmsHardwareVariant": bms_variant,
-                "bmsFirmwareVersion": bms_fw_version,
-                "eolQualificationStatus": decoded["status"],
-                "verifiedPackVoltageV": decoded["pack_v"],
-                "maxCellVoltageSpreadMv": decoded["delta_mv"],
-                "modbusCrc16Checksum": decoded["crc_hex"],
-            }
-
-        safe_pack_slug = _safe_filename(pack_serial, fallback="PACK")
-        trace_csv_bytes = trace_df.to_csv(index=False).encode("utf-8")
-        passport_json_bytes = json.dumps(passport_payload, indent=2).encode("utf-8")
-        eol_pdf_bytes = (
-            generate_eol_bms_pdf(
-                pack_serial,
-                cell_batch_id,
-                bms_variant,
-                bms_fw_version,
-                decoded,
-                raw_hex_str,
-                uv_v=uv_v,
-                ov_v=ov_v,
-            )
-            if HAS_FPDF
-            else None
-        )
-
-        eol_cols = st.columns(3 if eol_pdf_bytes is not None else 2)
-        with eol_cols[0]:
-            st.download_button(
-                label="📊 Download Traceability Log (.csv)",
-                data=trace_csv_bytes,
-                file_name=f"EOL_Traceability_{safe_pack_slug}.csv",
-                mime="text/csv",
-                use_container_width=True,
-            )
-        if eol_pdf_bytes is not None:
-            with eol_cols[1]:
-                st.download_button(
-                    label="📄 Download EOL QA Certificate (.pdf)",
-                    data=eol_pdf_bytes,
-                    file_name=f"EOL_QA_{safe_pack_slug}.pdf",
-                    mime="application/pdf",
-                    use_container_width=True,
-                )
-        with eol_cols[-1]:
-            st.download_button(
-                label="🌐 Download EU Battery Passport (.json)",
-                data=passport_json_bytes,
-                file_name=f"EU_Battery_Passport_{safe_pack_slug}.json",
-                mime="application/json",
-                use_container_width=True,
-            )
-
-        with st.expander("🧬 View Upstream Cell Genealogy & Lot Root-Cause History"):
-            trace = store.trace_pack_root_cause(pack_serial)
-            lot_cells = trace.get("lot_cells") if isinstance(trace, dict) else None
-            if isinstance(trace, dict) and trace.get("found") and isinstance(lot_cells, pd.DataFrame) and not lot_cells.empty:
-                lot_label = trace.get("pack", {}).get("lot_id", cell_batch_id)
-                st.caption(f"Showing all cells linked to upstream lot `{lot_label}` (ranked by DCIR):")
-                trace_cols = [
-                    c
-                    for c in [
-                        "cell_id",
-                        "hardware_schema",
-                        "discharge_cap_mah",
-                        "dcir_mohm",
-                        "coulombic_eff_pct",
-                        "grade_status",
-                    ]
-                    if c in lot_cells.columns
-                ]
-                st.dataframe(lot_cells[trace_cols], use_container_width=True, hide_index=True)
-            else:
-                st.info("Ingest cells under the same Lot ID in Tab 1 to see upstream cell-level genealogy linked to this pack.")
+        pasted_payload_text = st.text_area(
+            "Paste captured RS485 hex bytes or CAN 2.0B log lines (`ID#DATA` or `0x189
